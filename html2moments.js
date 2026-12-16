@@ -15,6 +15,7 @@ const { spawn } = require('child_process');
 const ROOT = __dirname;
 const LOG = path.join(ROOT, '运行日志.txt');
 const INPUT_DIR = path.join(ROOT, 'input');
+const LONG_MAX_DEFAULT = 4000; // 单张长图高度阈值（待微信实测校准）
 let logLines = [];
 function log(s) { const line = new Date().toISOString() + '  ' + s; logLines.push(line); console.log(s); }
 function flushLog() { fs.writeFileSync(LOG, logLines.join('\r\n') + '\r\n', 'utf8'); }
@@ -30,7 +31,7 @@ const CHROME_PATHS = [
 function parseArgs(argv) {
   const o = {
     files: [], width: 1080, height: 1080, mode: 'auto', shrink: false, strict: false,
-    minFont: 20, limit: 0, selector: null, theme: path.join(ROOT, 'theme.css'),
+    minFont: 20, limit: 0, longMax: LONG_MAX_DEFAULT, selector: null, theme: path.join(ROOT, 'theme.css'),
     out: null, chrome: null, bootstrap: false, doctor: false, help: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -46,17 +47,18 @@ function parseArgs(argv) {
     else if (a === '--selector') { const v = argv[++i]; if (!v) DIE('--selector 缺少选择器'); o.selector = v; }
     else if (a === '--theme') { const v = argv[++i]; if (!v) DIE('--theme 缺少路径'); o.theme = path.resolve(v); }
     else if (a === '--width' || a === '--height' || a === '--min-font' || a === '--limit' ||
-             a === '--out' || a === '--chrome') {
+             a === '--long-max' || a === '--out' || a === '--chrome') {
       const v = argv[++i];
       if (!v) DIE(a + ' 缺少参数值');
       if (a === '--width') o.width = +v;
       else if (a === '--height') o.height = +v;
       else if (a === '--min-font') o.minFont = +v;
       else if (a === '--limit') o.limit = +v;
+      else if (a === '--long-max') o.longMax = +v;
       else if (a === '--out') o.out = path.resolve(v);
       else if (a === '--chrome') o.chrome = path.resolve(v);
     } else if (a.startsWith('-')) DIE('未知参数：' + a);
-    else o.files.push(path.resolve(a));
+    else o.files.push(/^https?:\/\//i.test(a) ? a : path.resolve(a));
   }
   return o;
 }
@@ -80,7 +82,8 @@ function usage() {
   --limit N          只取前 N 张
   --shrink           允许溢出时缩字号（默认改为自动出长图）
   --min-font N       字号下限，默认 20
-  --strict           禁用兜底，识别不出就报错
+  --long-max N       长图分段高度阈值，默认 4000
+  --strict           禁用兜底/自动合成，识别不出就报错
   --width N / --height N   卡片尺寸，默认 1080 / 1080
   --theme PATH / --no-theme
   --out DIR / --chrome PATH
@@ -164,16 +167,33 @@ function bootstrap(file) {
   log('[bootstrap] 已生成：' + dest + '（' + secs.length + ' 个标记，请人工确认）');
 }
 
-async function navigate(cdp, url) {
-  await cdp.send('Page.navigate', { url });
+async function navigate(cdp, url, isURL) {
+  const nav = await cdp.send('Page.navigate', { url });
+  if (nav && nav.errorText) DIE('页面无法打开：' + nav.errorText);
   for (let i = 0; i < 80; i++) {
     const r = await cdp.send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true });
-    if (r.result.value === 'complete') return;
+    if (r.result.value === 'complete') break;
     await sleep(100);
   }
+  if (isURL) {
+    let prev = -1, stable = 0;
+    for (let i = 0; i < 16; i++) {
+      const n = (await cdp.send('Runtime.evaluate', {
+        expression: 'performance.getEntriesByType("resource").length', returnByValue: true
+      })).result.value;
+      if (n === prev) { if (++stable >= 2) break; } else { stable = 0; prev = n; }
+      await sleep(250);
+    }
+  }
+  const guard = (await cdp.send('Runtime.evaluate', {
+    expression: '({title:document.title||"",len:(document.body&&document.body.innerText||"").trim().length})',
+    returnByValue: true
+  })).result.value;
+  if (/登录|验证|login|sign in|access denied|禁止访问/i.test(guard.title)) DIE('页面需要登录或被拒绝访问：' + guard.title);
+  if (guard.len < 40) DIE('页面内容过少（' + guard.len + ' 字符），可能是空页或加载失败。');
 }
 
-async function detectSelector(cdp) {
+async function detectSelector(cdp, strict) {
   const expr = `(() => {
     const SPEC = [
       ['[data-card]',100],['[data-slide]',95],['section.slide',90],['.slide',85],
@@ -191,7 +211,49 @@ async function detectSelector(cdp) {
       if (els.length > 1 && els.every(e => e.hasAttribute('data-title'))) score += 10;
       if (!best || score > best.score) best = { selector: sel, score, count: els.length };
     }
-    return best || { selector: 'body', score: 0, count: 1, fallback: true };
+    if (!best || best.score === 0) {
+      if (${strict ? 'true' : 'false'}) return { selector:'', score:0, strictFail:true };
+      const TAGS = /^(H1|H2|H3|H4|P|LI|TABLE|BLOCKQUOTE|PRE)$/;
+      const blocks = [...document.querySelectorAll('h1,h2,h3,h4,p,li,table,blockquote,pre,div')].filter(e => {
+        const own = [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent.trim()).join('');
+        return (e.textContent || '').trim().length >= 20 && (TAGS.test(e.tagName) || own.length >= 10);
+      });
+      const top = blocks.filter(b => !blocks.some(o => o !== b && b.contains(o)));
+      if (top.length >= 2) {
+        const probe = document.createElement('div');
+        probe.style.cssText = 'position:absolute;left:-99999px;top:0;width:960px;font-size:24px;line-height:1.5;';
+        probe.innerHTML = '<style>h1,h2,h3,h4,p,li,div,table,blockquote,pre{font-size:24px!important;line-height:1.5!important}</style>';
+        document.body.appendChild(probe);
+        const heights = top.map(el => {
+          const c = el.cloneNode(true); probe.appendChild(c);
+          const h = c.getBoundingClientRect().height; probe.removeChild(c); return h || 40;
+        });
+        probe.remove();
+        const groups = []; let cur = [], curH = 0, curTitle = '';
+        top.forEach((el, i) => {
+          const h = heights[i];
+          if (cur.length && curH + h > 700) {
+            groups.push({ html: cur.join('\\n'), title: curTitle });
+            cur = []; curH = 0; curTitle = '';
+          }
+          if (!cur.length) {
+            const hd = el.querySelector ? el.querySelector('h1,h2,h3,h4') : null;
+            curTitle = ((hd || el).textContent || '').trim().slice(0, 40) || ('文字卡 ' + (groups.length + 1));
+          }
+          cur.push(el.outerHTML); curH += h;
+        });
+        if (cur.length) groups.push({ html: cur.join('\\n'), title: curTitle });
+        if (groups.length) {
+          const cards = groups.map((g, i) =>
+            '<section data-card="' + (g.title || ('文字卡 ' + (i + 1))).replace(/"/g, '&quot;') + '">' +
+            g.html + '</section>').join('\\n');
+          document.body.innerHTML = '<div class="wrap">' + cards + '</div>';
+          return { selector: '[data-card]', score: 50, count: groups.length, synthesized: true };
+        }
+      }
+      return { selector: 'body', score: 0, count: 1, fallback: true };
+    }
+    return best;
   })()`;
   return (await cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true })).result.value;
 }
@@ -277,25 +339,40 @@ function makePreview(outDir, base, o, results) {
     '</div></body></html>';
 }
 
-async function renderFile(cdp, file, o) {
+async function renderFile(cdp, file, o, outDir) {
   const themeCss = o.theme && fs.existsSync(o.theme) ? fs.readFileSync(o.theme, 'utf8') : '';
-  const url = 'file:///' + path.resolve(file).replace(/\\/g, '/');
-  log('处理：' + file);
-  await navigate(cdp, url);
+  const isURL = /^https?:\/\//i.test(file);
+  const url = isURL ? file : 'file:///' + path.resolve(file).replace(/\\/g, '/');
+  log('处理：' + (isURL ? file : path.basename(file)));
+  await navigate(cdp, url, isURL);
+  if (isURL) {
+    const snap = (await cdp.send('Runtime.evaluate', {
+      expression: 'document.documentElement.outerHTML', returnByValue: true
+    })).result.value;
+    const snapPath = path.join(INPUT_DIR, 'snapshot-' + Date.now() + '.html');
+    fs.mkdirSync(INPUT_DIR, { recursive: true });
+    fs.writeFileSync(snapPath, snap, 'utf8');
+    log('  └ 已存网页快照：' + path.basename(snapPath) + '（离线可复现，铁律 3 审查范围内）');
+  }
   await cdp.send('Emulation.setDeviceMetricsOverride',
     { width: o.width, height: o.height, deviceScaleFactor: 1, mobile: false });
 
   const auto = o.selector === null;
-  const detected = auto ? await detectSelector(cdp) : { selector: o.selector, count: -1, score: 999 };
+  const detected = auto ? await detectSelector(cdp, o.strict) : { selector: o.selector, count: -1, score: 999 };
+  if (detected.strictFail) DIE('只识别到纯文字，--strict 下不自动合成卡片。');
   if (auto) log('  └ 自动识别：' + detected.selector + '（' +
-    (detected.fallback ? '兜底单卡' : detected.count + ' 个候选') + '）');
+    (detected.synthesized ? '纯文字自动合成 ' + detected.count + ' 张' :
+     detected.fallback ? '兜底单卡' : detected.count + ' 个候选') + '）');
   const raw = await collect(cdp, detected.selector);
   if (!raw.found) DIE('页面内没有可处理的卡片内容。');
   let list = raw.list;
   if (o.limit > 0 && list.length > o.limit) { log('  └ 限制取前 ' + o.limit + ' 张'); list = list.slice(0, o.limit); }
   if (list.length === 0) DIE('没有可用卡片。');
 
-  const base = path.basename(file).replace(/\.html?$/i, '');
+  const base = isURL
+    ? new URL(file).hostname.replace(/[^a-zA-Z0-9_-]/g, '_') + '_' +
+      new URL(file).pathname.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60)
+    : path.basename(file).replace(/\.html?$/i, '');
   const pad = (n) => String(n).padStart(2, '0');
   list = list.map((x, i) => ({ ...x,
     foot: escapeAttr(base + '  ·  ' + pad(i + 1) + ' / ' + pad(list.length)),
@@ -322,12 +399,12 @@ async function renderFile(cdp, file, o) {
     }
   }
 
-  const outDir = o.out || path.join(path.dirname(file), 'moments-images');
   fs.mkdirSync(outDir, { recursive: true });
   const manifest = {
-    source: path.resolve(file), auto: auto, detectedSelector: detected.selector,
-    detectedCount: detected.count, fallback: !!detected.fallback, mode, size: [o.width, o.height],
-    minFont: o.minFont, shrink: o.shrink, cards: [], warnings: [],
+    source: isURL ? file : path.resolve(file), auto: auto, detectedSelector: detected.selector,
+    detectedCount: detected.count, fallback: !!detected.fallback, synthesized: !!detected.synthesized,
+    mode, size: [o.width, o.height], minFont: o.minFont, shrink: o.shrink,
+    longMax: o.longMax, cards: [], parts: [], needsSelection: false, warnings: [],
   };
   const results = [];
   const scales = [];
@@ -372,18 +449,58 @@ async function renderFile(cdp, file, o) {
   if (mode === 'long') {
     await writeDoc(cdp, buildDoc(raw.head, themeCss, bodies.join('\n'), o, 1, 'long'));
     const h = (await measure(cdp)).docH;
+    const totalH = Math.max(o.height, h);
     await cdp.send('Emulation.setDeviceMetricsOverride',
-      { width: o.width, height: Math.max(o.height, h), deviceScaleFactor: 1, mobile: false });
+      { width: o.width, height: totalH, deviceScaleFactor: 1, mobile: false });
     await sleep(150);
-    const shot = await cdp.send('Page.captureScreenshot', {
+    const full = await cdp.send('Page.captureScreenshot', {
       format: 'png', fromSurface: true, captureBeyondViewport: true,
-      clip: { x: 0, y: 0, width: o.width, height: Math.max(o.height, h), scale: 1 }
+      clip: { x: 0, y: 0, width: o.width, height: totalH, scale: 1 }
     });
-    const f = 'long-image.png';
-    fs.writeFileSync(path.join(outDir, f), Buffer.from(shot.data, 'base64'));
-    manifest.cards.push({ file: f, title: '完整长图', count: list.length, scale: 1 });
-    results.push({ file: f, title: '完整长图（' + list.length + ' 页）' });
-    log('  ✓ ' + f + '（' + o.width + '×' + Math.max(o.height, h) + '）');
+    fs.writeFileSync(path.join(outDir, 'long-image.png'), Buffer.from(full.data, 'base64'));
+    manifest.cards.push({ file: 'long-image.png', title: '完整长图', count: list.length, scale: 1 });
+    results.push({ file: 'long-image.png', title: '完整长图（' + list.length + ' 页）' });
+    log('  ✓ long-image.png（' + o.width + '×' + totalH + '）');
+
+    // 按卡片分组重新渲染分段，而不是按像素硬切：脚本型页面的 offsetTop 不可信
+    if (totalH > o.longMax && list.length > 1) {
+      // 先把视口恢复成卡片高度，否则 scrollHeight 会等于上次的长图高度
+      await cdp.send('Emulation.setDeviceMetricsOverride',
+        { width: o.width, height: o.height, deviceScaleFactor: 1, mobile: false });
+      const heights = [];
+      for (const x of list) {
+        await writeDoc(cdp, buildDoc(raw.head, themeCss, x.html, o, 1, 'long'));
+        heights.push((await measure(cdp)).docH || o.height);
+      }
+      const groups = []; let cur = [], curH = 0;
+      for (let i = 0; i < list.length; i++) {
+        const hh = heights[i] || o.height;
+        if (cur.length && curH + hh + 24 > o.longMax) { groups.push(cur); cur = []; curH = 0; }
+        cur.push(i); curH += hh + 24;
+      }
+      if (cur.length) groups.push(cur);
+      for (let gi = 0; gi < groups.length; gi++) {
+        const segBody = groups[gi].map(i => list[i].html).join('\n');
+        await cdp.send('Emulation.setDeviceMetricsOverride',
+          { width: o.width, height: o.height, deviceScaleFactor: 1, mobile: false });
+        await writeDoc(cdp, buildDoc(raw.head, themeCss, segBody, o, 1, 'long'));
+        const ph = Math.max(o.height, (await measure(cdp)).docH);
+        await cdp.send('Emulation.setDeviceMetricsOverride',
+          { width: o.width, height: ph, deviceScaleFactor: 1, mobile: false });
+        await sleep(120);
+        const shot = await cdp.send('Page.captureScreenshot', {
+          format: 'png', fromSurface: true, captureBeyondViewport: true,
+          clip: { x: 0, y: 0, width: o.width, height: ph, scale: 1 }
+        });
+        const f = 'long-part' + pad(gi + 1) + '.png';
+        fs.writeFileSync(path.join(outDir, f), Buffer.from(shot.data, 'base64'));
+        manifest.parts.push({ file: f, cards: groups[gi].map(i => i + 1), height: ph });
+        results.push({ file: f, title: '长图分段 ' + pad(gi + 1) + '（' + ph + 'px）' });
+        log('  ✓ ' + f + '（' + o.width + '×' + ph + '）');
+      }
+      manifest.needsSelection = groups.length > 9;
+      if (manifest.needsSelection) log('  └ 分段超过 9 张，已标记 needsSelection');
+    }
   } else {
     for (let i = 0; i < bodies.length; i++) {
       await writeDoc(cdp, buildDoc(raw.head, themeCss, bodies[i], o, scales[i] || 1, 'grid'));
@@ -399,7 +516,9 @@ async function renderFile(cdp, file, o) {
     }
   }
 
-  manifest.warnings.push('自动识别置信来源：' + (detected.fallback ? '兜底 body' : detected.selector));
+  manifest.warnings.push('自动识别置信来源：' +
+    (detected.synthesized ? '纯文字合成（confidence: low，建议手工加 data-card）' :
+     detected.fallback ? '兜底 body（confidence: low）' : detected.selector));
   fs.writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
   fs.writeFileSync(path.join(outDir, '预览.html'), makePreview(outDir, base, o, results), 'utf8');
   log('完成：' + outDir + '（' + results.length + ' 张输出）');
@@ -461,11 +580,23 @@ async function main() {
     log('CDP 就绪：' + (ver.Browser || ''));
     try {
       for (const file of o.files) {
-        if (!fs.existsSync(file)) DIE('文件不存在：' + file);
+        const isURLInput = /^https?:\/\//i.test(file);
+        if (!isURLInput && !fs.existsSync(file)) DIE('文件不存在：' + file);
+        let outDir = o.out;
+        if (!outDir) {
+          if (isURLInput) {
+            const u = new URL(file);
+            const slug = u.hostname.replace(/[^a-zA-Z0-9_-]/g, '_') + '_' +
+              u.pathname.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
+            outDir = path.join(ROOT, 'moments-images', slug);
+          } else {
+            outDir = path.join(path.dirname(file), 'moments-images');
+          }
+        }
         const target = await fetch('http://127.0.0.1:' + port + '/json/new?' + encodeURIComponent('about:blank'), { method: 'PUT' });
         const t = await target.json();
         const cdp = await CDP.connect(t.webSocketDebuggerUrl);
-        try { await renderFile(cdp, file, o); } finally { cdp.close(); }
+        try { await renderFile(cdp, file, o, outDir); } finally { cdp.close(); }
       }
     } finally { child.kill(); }
   } catch (e) {

@@ -2,13 +2,14 @@
 
 **把任意 HTML 一键转成适合发微信朋友圈的图片卡 —— 本地运行、0 token、无需选模式。**
 
-Purely local: no model calls, no cloud APIs, no network requests, no npm dependencies. Only Node 22+ (native `WebSocket`) and a local Chrome / Edge installation.
+Purely local: no model calls, no cloud APIs, no npm dependencies. Only Node 22+ (native `WebSocket`) and a local Chrome / Edge installation. 唯一的网络用途是**抓取你指定的目标网页**；本地文件转换完全离线。
 
 ## 一键用法
 
 1. 把 HTML 文件放进 `input\` 目录（可放多个），**双击 `一键生成朋友圈图片.bat`**。
 2. 或者直接把 HTML 文件**拖到 bat 图标上**。
-3. 命令行等同于：`node html2moments.js input.html`
+3. 想转网址：双击 `用网址生成图片.bat`，粘贴 `http://` 或 `https://` 地址即可；也可命令行 `node html2moments.js https://example.com/page`。
+4. 纯文字、无标记的页面也能直接丢进来，后台会自动切成卡片。
 
 图片生成在各 HTML 同级的 `moments-images\` 目录，含 `cardNN.png` 或 `long-image.png`、`manifest.json` 和 `预览.html`。
 
@@ -17,7 +18,8 @@ Purely local: no model calls, no cloud APIs, no network requests, no npm depende
 1. **识别结构**：按置信度依次尝试 `[data-card]` → 幻灯片 `.slide` / `data-title` → `section` / `article` / `.card`；脚本改写过 DOM 的页面也能识别。都识别不出就把整页当一张卡，不报错。
 2. **选输出方式**：≤9 张且方图放得下 → 1080×1080 九宫格；>9 张或内容过密 → 自动出长图。
 3. **可读性保障**：自动注入 `theme.css` 提升原文小字号；溢出时先尝试缩字号，跌破下限就整批转长图；决策与缩放比例写入 `manifest.json`。
-4. **留痕**：`运行日志.txt` 记录识别结果、选择理由和输出清单。
+4. **长图分段**：长图超过阈值（默认 4000px）时，按**卡片边界**重渲染成 `long-partNN.png`，避免在像素上硬切把文字行切断；完整 `long-image.png` 保留作为回退。分段超过 9 张时 manifest 标 `needsSelection`。
+5. **留痕**：`运行日志.txt` 记录识别结果、选择理由和输出清单；网址输入会额外存一份网页快照到 `input\`，供离线复现（属于铁律 3 审查范围，不会自动上传）。
 
 ## 高级选项（一般不用）
 
@@ -28,6 +30,7 @@ Purely local: no model calls, no cloud APIs, no network requests, no npm depende
 | `--limit N` | 只取前 N 张 | 全部 |
 | `--shrink` | 允许缩字号（自动模式已会先转长图） | 关 |
 | `--min-font N` | 字号下限 | 20 |
+| `--long-max N` | 长图分段阈值（待微信实测校准） | 4000 |
 | `--strict` | 禁用兜底与自动降级，识别不出就报错 | 关 |
 | `--width N` / `--height N` | 卡片尺寸 | 1080 / 1080 |
 | `--theme PATH` / `--no-theme` | 可读性主题 | 开启 |
@@ -53,6 +56,9 @@ Purely local: no model calls, no cloud APIs, no network requests, no npm depende
 | 字号太小 / 内容被裁 | 精简源 HTML，或调低 `--min-font`（不建议低于 18） |
 | `Chrome CDP 未能启动` | 跑 `--doctor`，或用 `--chrome` 指定浏览器路径 |
 | 没有反应 | 确认 HTML 已放入 `input\`，或把文件直接拖到 bat 上 |
+| 网址打不开 / 需要登录 | 工具会显式报错；可先把页面另存为 HTML 再拖进 `input\` |
+| 纯文字识别成 1 张大长图 | 用 `--selector` 手工指定，或在源 HTML 里加 `data-card` 提高准确度 |
+| 分段超过 9 张 | manifest 标 `needsSelection`，用 `--long-max` 调阈值或挑部分分段发布 |
 
 日志：`运行日志.txt`。浏览器 profile：`.profile/`。`input\*.html` 与生成目录均在 `.gitignore` 中，不会误传到 GitHub。
 
