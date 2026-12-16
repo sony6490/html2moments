@@ -56,7 +56,8 @@ Purely local: no model calls, no cloud APIs, no npm dependencies. Only Node 22+ 
 | 字号太小 / 内容被裁 | 精简源 HTML，或调低 `--min-font`（不建议低于 18） |
 | `Chrome CDP 未能启动` | 跑 `--doctor`，或用 `--chrome` 指定浏览器路径 |
 | 没有反应 | 确认 HTML 已放入 `input\`，或把文件直接拖到 bat 上 |
-| 网址打不开 / 需要登录 | 工具会显式报错；可先把页面另存为 HTML 再拖进 `input\` |
+| 网址报 `ERR_BLOCKED_BY_CLIENT` | 浏览器侧拦截时自动改用 HTTP 抓取 + 内联 CSS + 本地渲染；若图片资源仍被拦，可把页面另存为 HTML 再拖进 `input\` |
+| 只截到页面一小部分 | 候选块正文覆盖率低于 50% 时会自动退回整页长图；也可 `--selector body` 强制整页 |
 | 纯文字识别成 1 张大长图 | 用 `--selector` 手工指定，或在源 HTML 里加 `data-card` 提高准确度 |
 | 分段超过 9 张 | manifest 标 `needsSelection`，用 `--long-max` 调阈值或挑部分分段发布 |
 

@@ -169,7 +169,7 @@ function bootstrap(file) {
 
 async function navigate(cdp, url, isURL) {
   const nav = await cdp.send('Page.navigate', { url });
-  if (nav && nav.errorText) DIE('页面无法打开：' + nav.errorText);
+  if (nav && nav.errorText) return nav.errorText;
   for (let i = 0; i < 80; i++) {
     const r = await cdp.send('Runtime.evaluate', { expression: 'document.readyState', returnByValue: true });
     if (r.result.value === 'complete') break;
@@ -191,6 +191,7 @@ async function navigate(cdp, url, isURL) {
   })).result.value;
   if (/登录|验证|login|sign in|access denied|禁止访问/i.test(guard.title)) DIE('页面需要登录或被拒绝访问：' + guard.title);
   if (guard.len < 40) DIE('页面内容过少（' + guard.len + ' 字符），可能是空页或加载失败。');
+  return null;
 }
 
 async function detectSelector(cdp, strict) {
@@ -208,6 +209,8 @@ async function detectSelector(cdp, strict) {
       let score = w;
       if (els.length >= 2 && els.length <= 9) score += 20;
       if (els.length > 15) score -= 15;
+      // 轮播图、卡片这类选择器只出现一次时，多半是页面里的一个组件而不是卡片结构
+      if (els.length === 1 && /^(\.slide|\[data-slide\]|\.card|\.panel|main > div)$/.test(sel)) score -= 60;
       if (els.length > 1 && els.every(e => e.hasAttribute('data-title'))) score += 10;
       if (!best || score > best.score) best = { selector: sel, score, count: els.length };
     }
@@ -339,13 +342,51 @@ function makePreview(outDir, base, o, results) {
     '</div></body></html>';
 }
 
+async function fetchFallback(url) {
+  log('  └ 浏览器被拦，改用 HTTP 抓取 + 本地渲染');
+  let res;
+  try {
+    res = await fetch(url, {
+      redirect: 'follow',
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36' },
+    });
+  } catch (e) { DIE('HTTP 抓取也失败：' + e.message); }
+  if (!res.ok) DIE('HTTP 抓取失败：HTTP ' + res.status);
+  let html = await res.text();
+  const base = new URL(url);
+  // 内联外部样式表，避免 file:// 下相对路径失效；相对资源改绝对 URL
+  for (const m of [...html.matchAll(/<link\b[^>]*rel=["']?stylesheet["']?[^>]*href=["']([^"']+)["'][^>]*>/gi)]) {
+    try {
+      const css = await (await fetch(new URL(m[1], base).href)).text();
+      html = html.replace(m[0], '<style>' + css + '</style>');
+    } catch (_) {}
+  }
+  html = html.replace(/\b(src|href)=["']([^"']+)["']/gi, (all, attr, val) => {
+    if (/^(data:|#|javascript:|mailto:)/i.test(val)) return all;
+    try { return attr + '="' + new URL(val, base).href + '"'; } catch (_) { return all; }
+  });
+  fs.mkdirSync(INPUT_DIR, { recursive: true });
+  const p = path.join(INPUT_DIR, 'snapshot-' + Date.now() + '.html');
+  fs.writeFileSync(p, html, 'utf8');
+  log('  └ 已存抓取快照：' + path.basename(p) + '（离线可复现，铁律 3 审查范围内）');
+  return p;
+}
+
 async function renderFile(cdp, file, o, outDir) {
   const themeCss = o.theme && fs.existsSync(o.theme) ? fs.readFileSync(o.theme, 'utf8') : '';
   const isURL = /^https?:\/\//i.test(file);
-  const url = isURL ? file : 'file:///' + path.resolve(file).replace(/\\/g, '/');
+  let working = file, workingIsURL = isURL;
+  let url = isURL ? file : 'file:///' + path.resolve(file).replace(/\\/g, '/');
   log('处理：' + (isURL ? file : path.basename(file)));
-  await navigate(cdp, url, isURL);
-  if (isURL) {
+  const navErr = await navigate(cdp, url, isURL);
+  if (navErr) {
+    if (!isURL) DIE('页面无法打开：' + navErr);
+    working = await fetchFallback(file);
+    workingIsURL = false;
+    url = 'file:///' + path.resolve(working).replace(/\\/g, '/');
+    const err2 = await navigate(cdp, url, false);
+    if (err2) DIE('抓取后的本地页面也无法打开：' + err2);
+  } else if (isURL) {
     const snap = (await cdp.send('Runtime.evaluate', {
       expression: 'document.documentElement.outerHTML', returnByValue: true
     })).result.value;
@@ -363,7 +404,22 @@ async function renderFile(cdp, file, o, outDir) {
   if (auto) log('  └ 自动识别：' + detected.selector + '（' +
     (detected.synthesized ? '纯文字自动合成 ' + detected.count + ' 张' :
      detected.fallback ? '兜底单卡' : detected.count + ' 个候选') + '）');
-  const raw = await collect(cdp, detected.selector);
+  let raw = await collect(cdp, detected.selector);
+  if (auto && !detected.synthesized && detected.selector !== 'body') {
+    const cov = (await cdp.send('Runtime.evaluate', {
+      expression: `(() => {
+        const body = (document.body.innerText || '').trim().length;
+        const cards = [...document.querySelectorAll(${JSON.stringify(detected.selector)})]
+          .reduce((n, e) => n + (e.textContent || '').trim().length, 0);
+        return { body, cards };
+      })()`, returnByValue: true
+    })).result.value;
+    if (cov.body > 200 && cov.cards < cov.body * 0.5) {
+      log('  └ 候选仅覆盖 ' + Math.round(cov.cards / cov.body * 100) + '% 正文，改用整页');
+      detected.selector = 'body'; detected.fallback = true;
+      raw = await collect(cdp, 'body');
+    }
+  }
   if (!raw.found) DIE('页面内没有可处理的卡片内容。');
   let list = raw.list;
   if (o.limit > 0 && list.length > o.limit) { log('  └ 限制取前 ' + o.limit + ' 张'); list = list.slice(0, o.limit); }
