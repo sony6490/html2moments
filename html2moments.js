@@ -28,24 +28,26 @@ const CHROME_PATHS = [
 
 function parseArgs(argv) {
   const o = { files: [], width: 1080, height: 1080, mode: 'grid', shrink: false,
-              minFont: 20, theme: path.join(ROOT, 'theme.css'), out: null, chrome: null,
+              minFont: 20, limit: 0, selector: '[data-card]', theme: path.join(ROOT, 'theme.css'), out: null, chrome: null,
               bootstrap: false, doctor: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--help' || a === '-h') o.help = true;
     else if (a === '--bootstrap') o.bootstrap = true;
+    else if (a === '--selector') { const v = argv[++i]; if (!v) DIE('--selector 缺少选择器'); o.selector = v; }
     else if (a === '--doctor') o.doctor = true;
     else if (a === '--shrink') o.shrink = true;
     else if (a === '--no-theme') o.theme = null;
     else if (a === '--theme') { const v = argv[++i]; if (!v) DIE('--theme 缺少路径'); o.theme = path.resolve(v); }
     else if (a === '--long') o.mode = 'long';
     else if (a === '--grid') o.mode = 'grid';
-    else if (a === '--width' || a === '--height' || a === '--min-font' || a === '--out' || a === '--chrome') {
+    else if (a === '--width' || a === '--height' || a === '--min-font' || a === '--limit' || a === '--out' || a === '--chrome') {
       const v = argv[++i];
       if (!v) DIE(a + ' 缺少参数值');
       if (a === '--width') o.width = +v;
       else if (a === '--height') o.height = +v;
       else if (a === '--min-font') o.minFont = +v;
+      else if (a === '--limit') o.limit = +v;
       else if (a === '--out') o.out = path.resolve(v);
       else if (a === '--chrome') o.chrome = path.resolve(v);
     } else if (a.startsWith('-')) DIE('未知参数：' + a);
@@ -61,10 +63,12 @@ function usage() {
 
 选项：
   --bootstrap        生成带 data-card 标记的副本（*.cards.html），需人工确认后再跑主流程
+  --selector CSS     指定卡片选择器，默认 [data-card]；脚本型页面可用如 "section.slide"
   --long             输出一张完整长图（默认 --grid：多张方图，最多 9 张）
   --width N          卡片宽度，默认 1080
   --height N         卡片高度，默认 1080（九宫格用方图；非方图会被朋友圈裁切）
   --min-font N       字号下限，默认 20
+  --limit N          只取前 N 张卡（如 14 页幻灯片取前 9 页做九宫格）
   --no-theme         关闭默认可读性主题（保留原始字号）
   --theme PATH       指定主题 CSS
   --shrink           显式允许溢出时缩字号（默认硬失败）
@@ -134,8 +138,13 @@ function bootstrap(file) {
     const raw = out.slice(m.index + shifted, m.index + shifted + m[0].length);
     if (/\sdata-card\b/.test(raw)) continue;
     const after = out.slice(m.index + shifted + raw.length);
-    const h2 = after.match(/<h2\b[^>]*>([\s\S]*?)<\/h2>/i);
-    let title = h2 ? h2[1].replace(/<[^>]+>/g, '').replace(/^\s*\d+\s*/, '').trim() : '卡片' + (i + 1);
+    const dt = raw.match(/\sdata-title\s*=\s*"([^"]*)"/i);
+    const hd = raw.match(/<h[12]\b[^>]*>([\s\S]*?)<\/h[12]>/i);
+    let title = dt ? dt[1] : (hd ? hd[1].replace(/<[^>]+>/g, '') : '').trim();
+    if (!title) {
+      const later = after.match(/<h[12]\b[^>]*>([\s\S]*?)<\/h[12]>/i);
+      title = later ? later[1].replace(/<[^>]+>/g, '').trim() : '卡片' + (i + 1);
+    }
     title = title.replace(/["<>]/g, '').slice(0, 40);
     out = out.slice(0, m.index + shifted) + raw.replace(/^<section/i, '<section data-card="' + title + '"') + after;
     shifted += (' data-card="' + title + '"').length;
@@ -162,7 +171,9 @@ async function renderFile(cdp, file, o) {
 
   const collect = await cdp.send('Runtime.evaluate', {
     expression: `(() => {
-      const cards = [...document.querySelectorAll('[data-card]')];
+      const cards = [...document.querySelectorAll(${JSON.stringify(o.selector)})];
+      cards.forEach((c, i) => { if (!c.hasAttribute('data-card')) c.setAttribute('data-card',
+        c.getAttribute('data-title') || ((c.querySelector('h1,h2') || {}).textContent || '').trim() || ('卡片' + (i + 1))); });
       const head = document.head.innerHTML.replace(/<script[\\s\\S]*?<\\/script>/gi, '');
       const list = cards.map((c, i) => {
         let el = c, chain = [];
@@ -179,10 +190,12 @@ async function renderFile(cdp, file, o) {
       return { head, list, found: cards.length };
     })()`, returnByValue: true
   });
-  const { head, list, found } = collect.result.value;
-  if (!found) DIE('未找到 [data-card] 元素：' + file + '。请先跑 --bootstrap 并人工确认标记。');
-  if (o.mode === 'grid' && found > 9) {
-    DIE('检测到 ' + found + ' 张卡，超过朋友圈九宫格上限 9。请精简到 9 张，或改用 --long 输出长图。');
+  const { head, found } = collect.result.value;
+  let list = collect.result.value.list;
+  if (!found) DIE('未找到匹配元素（' + o.selector + '）：' + file + '。请先跑 --bootstrap，或用 --selector 指定卡片选择器。');
+  if (o.limit > 0 && list.length > o.limit) { log('  └ 限制取前 ' + o.limit + ' 张（原 ' + list.length + ' 张）'); list = list.slice(0, o.limit); }
+  if (o.mode === 'grid' && list.length > 9) {
+    DIE('检测到 ' + list.length + ' 张卡，超过朋友圈九宫格上限 9。请用 --limit 9 取前 9 张，或改用 --long 输出长图。');
   }
 
   const outDir = o.out || path.join(path.dirname(file), 'moments-images');
@@ -240,7 +253,18 @@ async function renderFile(cdp, file, o) {
       const effMin = check.minFont * scale;
       const over = check.scroll > check.client;
       if (!over) {
-        if (effMin < o.minFont) DIE('第 ' + (i + 1) + ' 张卡字号 ' + effMin.toFixed(1) + 'px 低于下限 ' + o.minFont + 'px，不宜发朋友圈。请精简文案。');
+        if (effMin < o.minFont) {
+          const who = (await cdp.send('Runtime.evaluate', {
+            expression: `(() => { let best = null;
+              document.querySelectorAll('[data-card] *').forEach(e => {
+                if (![...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) return;
+                const s = parseFloat(getComputedStyle(e).fontSize) || 1e9;
+                if (!best || s < best.s) best = { s, t: e.tagName.toLowerCase(), c: String(e.className).slice(0,30) };
+              }); return best; })()`, returnByValue: true
+            })).result.value;
+          DIE('第 ' + (i + 1) + ' 张卡字号 ' + effMin.toFixed(1) + 'px 低于下限 ' + o.minFont + 'px（最小元素：' +
+              (who ? who.t + (who.c ? '.' + who.c.split(' ')[0] : '') : '未知') + '）。请精简文案或用 --theme 指定主题。');
+        }
         break;
       }
       if (!o.shrink) {

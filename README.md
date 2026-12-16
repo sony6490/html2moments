@@ -12,7 +12,13 @@ Purely local: no model calls, no cloud APIs, no network requests, no npm depende
    <section data-card="三条结论"> ... </section>
    ```
 
-   `data-card` 的值会作为卡片标题；不写则用「卡片N」。
+   `data-card` 的值会作为卡片标题；不写则依次尝试 `data-title`、卡片内首个 `h1/h2`，最后用「卡片N」。
+
+   脚本型页面（如幻灯片、SPA）会在运行时改写 DOM，可能把 `data-card` 剥掉。此时不要改源文件，直接用 `--selector` 指定稳定的选择器，例如：
+
+   ```bash
+   node html2moments.js --selector "section.slide" --limit 9 input.html
+   ```
 
 2. Windows 下把 html 文件拖到 `一键生成朋友圈图片.bat` 上（可拖多个文件）；或命令行运行：
 
@@ -35,6 +41,8 @@ node html2moments.js --bootstrap input.html
 | 参数 | 含义 | 默认 |
 |---|---|---|
 | `--bootstrap` | 生成带 `data-card` 标记的副本，不直接出图 | — |
+| `--selector CSS` | 指定卡片选择器；脚本型页面可用 `section.slide` 等 | `[data-card]` |
+| `--limit N` | 只取前 N 张（如 14 页幻灯片取前 9 页做九宫格） | 全部 |
 | `--long` | 输出一张完整长图 | — |
 | `--grid` | 输出多张方图（上限 9 张） | 默认 |
 | `--width N` / `--height N` | 卡片尺寸 | 1080 / 1080 |
@@ -48,7 +56,7 @@ node html2moments.js --bootstrap input.html
 
 ## 设计口径（为什么要这样）
 
-- **只认标记，不自动猜**：JS 渲染页、CSS 多栏布局靠自动抽取必然错位，而且错得不明显。主流程遇到无标记 HTML 直接失败并提示 bootstrap。
+- **只认明确标记，不自动猜**：JS 渲染页、CSS 多栏布局靠自动抽取必然错位，而且错得不明显。默认认 `[data-card]`；脚本型页面用 `--selector` 指定稳定选择器，无匹配则直接失败并提示 bootstrap。
 - **渲染原始 HTML**：保留原 `<head>` 样式和相对路径，不抽取正文、不重写 CSS。脚本标签会被剥离以避免重入副作用。
 - **方图 1080×1080**：朋友圈九宫格会把非方图居中裁成正方形，标题和页码正好被切掉；方图不会。超过 9 张直接失败并建议改 `--long`。
 - **溢出硬失败**：静默缩字号会产出手机上根本看不清的图，用户却看不出来。`--shrink` 需显式开启，且受字号下限约束，每次缩放都写入 `manifest.json`。
@@ -64,7 +72,7 @@ node html2moments.js --bootstrap input.html
 
 | 报错 | 处理 |
 |---|---|
-| `未找到 [data-card] 元素` | 先 `--bootstrap` 并人工确认标记 |
+| `未找到匹配元素` | 先 `--bootstrap` 并人工确认；若页面脚本会改写 DOM，改用 `--selector`（如 `section.slide`） |
 | `内容溢出 Npx` | 报错会列出撑高的子元素（如 `table:1156px`），据此拆分该卡；确需压缩用 `--shrink` |
 | `字号低于下限` | 原文 12px 小字由默认 `theme.css` 提到可读区间；仍失败说明内容太密，精简文案 |
 | `超过 9 张` | 精简到 9 张或改 `--long` |
