@@ -11,7 +11,7 @@ Purely local: no model calls, no cloud APIs, no npm dependencies. Only Node 22+ 
 3. 想转网址：双击 `用网址生成图片.bat`，粘贴 `http://` 或 `https://` 地址即可；也可命令行 `node html2moments.js https://example.com/page`。
 4. 纯文字、无标记的页面也能直接丢进来，后台会自动切成卡片。
 
-图片生成在各 HTML 同级的 `moments-images\` 目录，含 `cardNN.png` 或 `long-image.png`、`manifest.json` 和 `预览.html`。
+图片统一生成在 `output\<文件名>\`，含 `cardNN.png` 或 `long-image.png` / `long-partNN.png`、`manifest.json` 和 `预览.html`。根目录只放程序文件，不再散落生成物。
 
 ## 后台自动做什么（你不用管）
 
@@ -19,7 +19,23 @@ Purely local: no model calls, no cloud APIs, no npm dependencies. Only Node 22+ 
 2. **选输出方式**：≤9 张且方图放得下 → 1080×1080 九宫格；>9 张或内容过密 → 自动出长图。
 3. **可读性保障**：自动注入 `theme.css` 提升原文小字号；溢出时先尝试缩字号，跌破下限就整批转长图；决策与缩放比例写入 `manifest.json`。
 4. **长图分段**：长图超过阈值（默认 4000px）时，按**卡片边界**重渲染成 `long-partNN.png`，避免在像素上硬切把文字行切断；完整 `long-image.png` 保留作为回退。分段超过 9 张时 manifest 标 `needsSelection`。
-5. **留痕**：`运行日志.txt` 记录识别结果、选择理由和输出清单；网址输入会额外存一份网页快照到 `input\`，供离线复现（属于铁律 3 审查范围，不会自动上传）。
+5. **留痕与整洁**：所有运行时产物集中在 `.runtime\`（日志、网页快照、浏览器 profile），每次运行结束自动删除 profile，超过 7 天的快照自动清理；网址快照供离线复现（属于铁律 3 审查范围，不会自动上传）。
+6. **目录不堆积**：根目录只保留程序文件；输入放 `input\`，输出放 `output\<文件名>\`。双击 `整理文件夹.bat` 可预览并执行清理：过期快照、临时 profile、根目录散落 HTML（移到 `input\`）、空目录。
+
+## 目录结构
+
+```
+html2moments\
+├─ 一键生成朋友圈图片.bat      ← 本地 HTML 一键入口
+├─ 用网址生成图片.bat          ← 网址入口
+├─ 整理文件夹.bat              ← 清理/归位（默认预览，输 y 才执行）
+├─ html2moments.js             ← 核心程序
+├─ theme.css / README.md / LICENSE / .gitignore
+├─ input\                      ← 放待转换 HTML（已 gitignore）
+├─ output\<文件名>\            ← 生成图片（已 gitignore）
+├─ .runtime\                   ← 日志 / 快照 / 浏览器 profile（已 gitignore，自动清理）
+└─ test\                       ← 烟测样例
+```
 
 ## 高级选项（一般不用）
 
@@ -61,7 +77,7 @@ Purely local: no model calls, no cloud APIs, no npm dependencies. Only Node 22+ 
 | 纯文字识别成 1 张大长图 | 用 `--selector` 手工指定，或在源 HTML 里加 `data-card` 提高准确度 |
 | 分段超过 9 张 | manifest 标 `needsSelection`，用 `--long-max` 调阈值或挑部分分段发布 |
 
-日志：`运行日志.txt`。浏览器 profile：`.profile/`。`input\*.html` 与生成目录均在 `.gitignore` 中，不会误传到 GitHub。
+日志：`.runtime\log.txt`（每次运行覆盖，不增长）。浏览器 profile 每次运行后删除。`input\*.html`、`output\`、`.runtime\` 均已在 `.gitignore` 中，不会误传到 GitHub。
 
 ## 许可
 

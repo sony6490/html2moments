@@ -13,12 +13,19 @@ const net = require('net');
 const { spawn } = require('child_process');
 
 const ROOT = __dirname;
-const LOG = path.join(ROOT, '运行日志.txt');
-const INPUT_DIR = path.join(ROOT, 'input');
+const INPUT_DIR = path.join(ROOT, 'input');          // 用户放置待转换 HTML
+const OUTPUT_DIR = path.join(ROOT, 'output');        // 所有生成图片集中在此
+const RUNTIME_DIR = path.join(ROOT, '.runtime');     // 运行时缓存（每次清理）
+const PROFILE_DIR = path.join(RUNTIME_DIR, 'profile');
+const SNAPSHOT_DIR = path.join(RUNTIME_DIR, 'snapshots');
+const LOG = path.join(RUNTIME_DIR, 'log.txt');
 const LONG_MAX_DEFAULT = 4000; // 单张长图高度阈值（待微信实测校准）
 let logLines = [];
 function log(s) { const line = new Date().toISOString() + '  ' + s; logLines.push(line); console.log(s); }
-function flushLog() { fs.writeFileSync(LOG, logLines.join('\r\n') + '\r\n', 'utf8'); }
+function flushLog() {
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  fs.writeFileSync(LOG, logLines.join('\r\n') + '\r\n', 'utf8');
+}
 const DIE = (msg) => { log('[错误] ' + msg); throw new Error(msg); };
 
 const CHROME_PATHS = [
@@ -32,13 +39,15 @@ function parseArgs(argv) {
   const o = {
     files: [], width: 1080, height: 1080, mode: 'auto', shrink: false, strict: false,
     minFont: 20, limit: 0, longMax: LONG_MAX_DEFAULT, selector: null, theme: path.join(ROOT, 'theme.css'),
-    out: null, chrome: null, bootstrap: false, doctor: false, help: false,
+    out: null, chrome: null, bootstrap: false, doctor: false, tidy: false, apply: false, help: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--help' || a === '-h') o.help = true;
     else if (a === '--bootstrap') o.bootstrap = true;
     else if (a === '--doctor') o.doctor = true;
+    else if (a === '--tidy') o.tidy = true;
+    else if (a === '--apply') o.apply = true;
     else if (a === '--shrink') o.shrink = true;
     else if (a === '--strict') o.strict = true;
     else if (a === '--no-theme') o.theme = null;
@@ -89,6 +98,7 @@ function usage() {
   --out DIR / --chrome PATH
   --bootstrap        生成带 data-card 标记的副本（人工确认）
   --doctor           环境自检
+  --tidy [--apply]   整理目录：预览/执行清理（临时文件、快照、profile、根目录散落 HTML）
   -h, --help
 `);
 }
@@ -365,8 +375,8 @@ async function fetchFallback(url) {
     if (/^(data:|#|javascript:|mailto:)/i.test(val)) return all;
     try { return attr + '="' + new URL(val, base).href + '"'; } catch (_) { return all; }
   });
-  fs.mkdirSync(INPUT_DIR, { recursive: true });
-  const p = path.join(INPUT_DIR, 'snapshot-' + Date.now() + '.html');
+  fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
+  const p = path.join(SNAPSHOT_DIR, 'snapshot-' + Date.now() + '.html');
   fs.writeFileSync(p, html, 'utf8');
   log('  └ 已存抓取快照：' + path.basename(p) + '（离线可复现，铁律 3 审查范围内）');
   return p;
@@ -390,7 +400,7 @@ async function renderFile(cdp, file, o, outDir) {
     const snap = (await cdp.send('Runtime.evaluate', {
       expression: 'document.documentElement.outerHTML', returnByValue: true
     })).result.value;
-    const snapPath = path.join(INPUT_DIR, 'snapshot-' + Date.now() + '.html');
+    const snapPath = path.join(SNAPSHOT_DIR, 'snapshot-' + Date.now() + '.html');
     fs.mkdirSync(INPUT_DIR, { recursive: true });
     fs.writeFileSync(snapPath, snap, 'utf8');
     log('  └ 已存网页快照：' + path.basename(snapPath) + '（离线可复现，铁律 3 审查范围内）');
@@ -580,6 +590,56 @@ async function renderFile(cdp, file, o, outDir) {
   log('完成：' + outDir + '（' + results.length + ' 张输出）');
 }
 
+function tidy(o) {
+  const KEEP = new Set(['.git', 'input', 'output', 'test', '.runtime']);
+  const actions = [];
+  const cutoff = Date.now() - 7 * 86400 * 1000;
+
+  if (fs.existsSync(SNAPSHOT_DIR)) {
+    for (const f of fs.readdirSync(SNAPSHOT_DIR)) {
+      const p = path.join(SNAPSHOT_DIR, f);
+      try { if (fs.statSync(p).mtimeMs < cutoff) actions.push(['删除过期快照', p, 'file']); } catch (_) {}
+    }
+  }
+  if (fs.existsSync(PROFILE_DIR)) actions.push(['删除浏览器临时 profile', PROFILE_DIR, 'dir']);
+  for (const name of ['运行日志.txt', '.profile']) {
+    const p = path.join(ROOT, name);
+    if (fs.existsSync(p)) actions.push(['删除根目录遗留临时文件', p, fs.statSync(p).isDirectory() ? 'dir' : 'file']);
+  }
+  for (const f of fs.readdirSync(ROOT)) {
+    const p = path.join(ROOT, f);
+    if (KEEP.has(f) || !fs.statSync(p).isFile()) continue;
+    if (/^snapshot-.*\.html$/i.test(f)) actions.push(['删除根目录快照', p, 'file']);
+    else if (/\.html?$/i.test(f)) actions.push(['移动散落 HTML 到 input\\', p, 'move']);
+  }
+  if (fs.existsSync(OUTPUT_DIR)) {
+    for (const d of fs.readdirSync(OUTPUT_DIR)) {
+      const p = path.join(OUTPUT_DIR, d);
+      try { if (fs.statSync(p).isDirectory() && fs.readdirSync(p).length === 0) actions.push(['删除空输出目录', p, 'dir']); } catch (_) {}
+    }
+  }
+  for (const f of fs.readdirSync(ROOT)) {
+    const p = path.join(ROOT, f);
+    if (KEEP.has(f) || !fs.statSync(p).isDirectory()) continue;
+    try { if (fs.readdirSync(p).length === 0) actions.push(['删除根目录空目录', p, 'dir']); } catch (_) {}
+  }
+
+  if (!actions.length) { log('[整理] 目录已整齐，无需处理。'); return; }
+  log('[整理] ' + (o.apply ? '执行' : '预览（加 --apply 才执行）') + '，共 ' + actions.length + ' 项：');
+  for (const [why, p, kind] of actions) log('  · ' + why + '：' + path.relative(ROOT, p));
+  if (!o.apply) return;
+  for (const [, p, kind] of actions) {
+    try {
+      if (kind === 'move') {
+        fs.mkdirSync(INPUT_DIR, { recursive: true });
+        fs.renameSync(p, path.join(INPUT_DIR, path.basename(p)));
+      } else if (kind === 'dir') fs.rmSync(p, { recursive: true, force: true });
+      else fs.unlinkSync(p);
+    } catch (e) { log('  [跳过] ' + path.relative(ROOT, p) + '：' + e.message); }
+  }
+  log('[整理] 完成。新结构：input\\（输入）· output\\（输出）· .runtime\\（临时）· 根目录仅程序文件。');
+}
+
 async function doctor(o) {
   log('== 环境自检 ==');
   const chrome = findChrome(o.chrome);
@@ -587,7 +647,7 @@ async function doctor(o) {
   log('Node：' + process.version + '，WebSocket：' + typeof WebSocket);
   if (typeof WebSocket === 'undefined') DIE('需要 Node 22+（原生 WebSocket）。');
   const port = await freePort();
-  const profile = path.join(ROOT, '.profile');
+  const profile = PROFILE_DIR;
   fs.mkdirSync(profile, { recursive: true });
   const child = spawn(chrome, ['--headless=new', '--disable-gpu', '--no-first-run',
     '--user-data-dir=' + profile, '--remote-debugging-port=' + port,
@@ -606,8 +666,17 @@ async function main() {
   const o = parseArgs(process.argv.slice(2));
   try {
     if (o.help) { usage(); return; }
+    if (o.tidy) { tidy(o); return; }
     if (o.doctor) { await doctor(o); return; }
     if (o.bootstrap) { o.files.forEach(bootstrap); return; }
+    // 每次运行自动清掉超过 7 天的网页快照，避免工作盘堆积（铁律 1 / 4）
+    if (fs.existsSync(SNAPSHOT_DIR)) {
+      const cutoff = Date.now() - 7 * 86400 * 1000;
+      for (const f of fs.readdirSync(SNAPSHOT_DIR)) {
+        const p = path.join(SNAPSHOT_DIR, f);
+        try { if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p); } catch (_) {}
+      }
+    }
     if (!o.files.length) {
       if (fs.existsSync(INPUT_DIR)) {
         o.files = fs.readdirSync(INPUT_DIR)
@@ -620,7 +689,7 @@ async function main() {
     if (!Number.isFinite(o.width) || !Number.isFinite(o.height) || o.width < 400 || o.height < 400) DIE('尺寸参数不合法');
     const chrome = findChrome(o.chrome);
     const port = await freePort();
-    const profile = path.join(ROOT, '.profile');
+    const profile = PROFILE_DIR;
     fs.mkdirSync(profile, { recursive: true });
     log('启动浏览器：' + chrome + '，端口 ' + port);
     const child = spawn(chrome, ['--headless=new', '--disable-gpu', '--hide-scrollbars',
@@ -644,9 +713,9 @@ async function main() {
             const u = new URL(file);
             const slug = u.hostname.replace(/[^a-zA-Z0-9_-]/g, '_') + '_' +
               u.pathname.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
-            outDir = path.join(ROOT, 'moments-images', slug);
+            outDir = path.join(OUTPUT_DIR, slug);
           } else {
-            outDir = path.join(path.dirname(file), 'moments-images');
+            outDir = path.join(OUTPUT_DIR, path.basename(file).replace(/\.html?$/i, '') || 'input');
           }
         }
         const target = await fetch('http://127.0.0.1:' + port + '/json/new?' + encodeURIComponent('about:blank'), { method: 'PUT' });
@@ -654,7 +723,11 @@ async function main() {
         const cdp = await CDP.connect(t.webSocketDebuggerUrl);
         try { await renderFile(cdp, file, o, outDir); } finally { cdp.close(); }
       }
-    } finally { child.kill(); }
+    } finally {
+      child.kill();
+      await sleep(300);
+      try { fs.rmSync(PROFILE_DIR, { recursive: true, force: true }); } catch (_) {}
+    }
   } catch (e) {
     console.error('\n[失败] ' + e.message);
     process.exitCode = 1;
