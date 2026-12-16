@@ -34,6 +34,7 @@ html2moments\
 ├─ input\                      ← 放待转换 HTML（已 gitignore）
 ├─ output\<文件名>\            ← 生成图片（已 gitignore）
 ├─ .runtime\                   ← 日志 / 快照 / 浏览器 profile（已 gitignore，自动清理）
+├─ dashboard\                  ← 全景看板（与 Patent-KB 总看板双向超链接）
 └─ test\                       ← 烟测样例
 ```
 
