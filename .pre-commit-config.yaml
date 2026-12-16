@@ -1,0 +1,15 @@
+# 推送前密钥扫描（铁律 3）
+# 安装：pip install pre-commit && pre-commit install
+# 手动全量：pre-commit run --all-files ；历史扫描：gitleaks detect --source . --log-opts="--all"
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=500"]   # 拦截误提交的 png / 快照
+      - id: detect-private-key
+      - id: check-merge-conflict

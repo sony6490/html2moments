@@ -1,13 +1,19 @@
-# 运行时缓存（profile / 日志 / 网页快照）与生成输出，全部不入库
+# 运行时缓存（profile / 日志 / 网页快照 / Chrome 临时文件）
 .runtime/
+# 输出：生成的图片、manifest、预览
 output/
-# 一键输入目录：只保留说明，用户放入的 HTML 不入库
+# 输入：只保留说明，用户放入的 HTML 不入库
 input/*
 !input/README.md
-# 测试产生的图片不入库
+# 测试输出
+test/out/
 moments-images/
+dashboard/preview*.png
 *.cards.html
+# 本地配置与密钥（铁律 3）
+.env
+.env.*
+*.local.*
 node_modules/
 .DS_Store
 Thumbs.db
-*.log
