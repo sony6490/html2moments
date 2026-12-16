@@ -1,5 +1,8 @@
 .profile/
 运行日志.txt
+# 本地测试用的真实业务 HTML，不入库
+知识库分享演示文稿.html
+*.cards.html
 moments-images/
 node_modules/
 .DS_Store
