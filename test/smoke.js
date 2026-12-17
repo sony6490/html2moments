@@ -15,8 +15,8 @@ const CLI = path.join(ROOT, 'html2moments.js');
 const keep = process.argv.includes('--keep');
 let pass = 0, fail = 0;
 
-function run(args) {
-  const r = spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 180000 });
+function run(args, env) {
+  const r = spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: 'utf8', timeout: 180000, env: { ...process.env, ...(env || {}) } });
   const out = (r.stdout || '') + (r.stderr || '');
   // 原生崩溃（如 0xC0000409）时 status 为负数或 null，明确标出来，避免误判为「卡住」
   return { code: r.status, out: (r.status === null || r.status < 0 ? '[进程异常终止 status=' + r.status + ' signal=' + r.signal + ']\n' : '') + out };
@@ -129,7 +129,7 @@ console.log('[8] --paged：带导航/侧栏的真实网页结构 → 抽正文 +
 
 console.log('[9] --paged：超 9 页 → 按 9 张一组；再次运行旧组目录被清理');
 {
-  const f = page('huge', '<article><h1>超长文</h1>' + Array.from({ length: 40 }, (_, i) => '<h2>节' + i + '</h2>' + para(8)).join('') + '</article>');
+  const f = page('huge', '<article><h1>超长文</h1>' + Array.from({ length: 120 }, (_, i) => '<h2>节' + i + '</h2>' + para(8)).join('') + '</article>');
   const d = path.join(OUT, 'huge');
   const r = run([f, '--out', d, '--paged']);
   check('退出码 0', r.code === 0, r.out);
@@ -174,6 +174,84 @@ console.log('[13] 原子发布：渲染中途失败，上一次的输出保持�
   check('第二次失败退出', r2.code === 1, r2.out);
   check('旧的 card01/card02/manifest 仍在', ['card01.png', 'card02.png', 'manifest.json'].every(f => fs.existsSync(path.join(d, f))), fs.existsSync(d) ? fs.readdirSync(d) : '目录不存在');
   check('没有残留 .staging', !fs.existsSync(d + '.staging'));
+}
+
+console.log('[14] --paged：公众号式结构（每段一个 <section>、正文无 <p>、初始 hidden）→ 连续排版');
+{
+  const secs = Array.from({ length: 30 }, (_, i) => '<section style="margin:40px 0 60px 120px;padding:24px"><span>第' + i + '段：' + '公众号正文用 section 和 span 排版，'.repeat(3) + '</span></section>').join('');
+  const f = page('wechat', '<div id="page-content"><h1 id="activity-name">公众号标题</h1><div class="meta">作者 · 2026-12-17</div>' +
+    '<div id="js_content" style="visibility:hidden">' + secs + '</div><div class="rich_media_tool">阅读 1000 赞 10 推荐阅读文字</div></div>');
+  const d = path.join(OUT, 'wechat');
+  const r = run([f, '--out', d, '--paged']);
+  check('退出码 0', r.code === 0, r.out);
+  check('抽到 #js_content', /已抽取正文：div#js_content/.test(r.out), r.out);
+  if (r.code === 0) check('30 段合并为 ≤ 8 页（不是每段一页）', manifest(d).pages.length <= 8, manifest(d).pages.length);
+}
+
+console.log('[15] 反爬拦截页 → 明确报错，不生成垃圾图');
+{
+  const f = page('blocked', '{"error":{"message":"您当前请求存在异常，暂时限制本次访问。","code":40362}}');
+  const d = path.join(OUT, 'blocked');
+  const r = run([f, '--out', d, '--paged']);
+  check('退出码 1', r.code === 1, r.out);
+  check('提示反爬并给出处理办法', /反爬限制[\s\S]*Ctrl\+S/.test(r.out), r.out);
+  check('没有生成图片', !fs.existsSync(path.join(d, 'card01.png')));
+}
+
+console.log('[16] 字号下限在 CSP 禁止内联脚本的页面上仍生效（公众号实测）');
+{
+  const body = '<article><h1>CSP 页面</h1>' + Array.from({ length: 12 }, () => '<p style="font-size:14px">' + '小字号正文用于验证字号下限，'.repeat(6) + '</p>').join('') + '</article>';
+  const p = path.join(OUT, 'src', 'csp.html');
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src \'none\'"><title>csp</title></head><body>' + body + '</body></html>', 'utf8');
+  const d1 = path.join(OUT, 'csp22'), d2 = path.join(OUT, 'csp34');
+  const r1 = run([p, '--out', d1, '--paged']);
+  const r2 = run([p, '--out', d2, '--paged', '--min-font', '34']);
+  check('两次都成功', r1.code === 0 && r2.code === 0, r1.out + r2.out);
+  if (r1.code === 0 && r2.code === 0) {
+    const m1 = manifest(d1), m2 = manifest(d2);
+    check('--min-font 34 实际字号 ≥ 27（允许缩放到 0.8）', m2.pages.every(x => x.minFontPx >= 27), JSON.stringify(m2.pages.map(x => x.minFontPx)));
+    check('--min-font 34 页数多于默认', m2.pages.length > m1.pages.length, m1.pages.length + ' vs ' + m2.pages.length);
+  }
+}
+
+console.log('[17] 祖先包裹居中（公众号 max-width:677 + margin:auto + padding:20）→ 卡片不右移、不被裁');
+{
+  const secs = Array.from({ length: 12 }, (_, i) => '<section><span>第' + i + '段：' + '居中包裹层会把卡片整体推向右侧，'.repeat(4) + '</span></section>').join('');
+  const f = page('centered', '<div class="rich_media"><div class="rich_media_inner"><div class="rich_media_area_primary">' +
+    '<div class="rich_media_area_primary_inner" style="max-width:677px;margin:0 auto;padding:0 20px"><div class="rich_media_wrp">' +
+    '<h1 id="activity-name">居中包裹</h1><div id="js_content">' + secs + '</div></div></div></div></div></div>');
+  for (const mode of [['--paged'], []]) {
+    const d = path.join(OUT, 'centered' + (mode.length ? '_paged' : '_auto'));
+    const r = run([f, '--out', d, ...mode]);
+    check((mode[0] || 'auto') + ' 退出码 0', r.code === 0, r.out);
+    if (r.code === 0 && mode.length) {
+      const m = manifest(d);
+      check('--paged 每页卡片左偏 0', m.pages.every(x => x.cardLeft === 0), JSON.stringify(m.pages.map(x => x.cardLeft)));
+      check('--paged 每页无超宽', m.pages.every(x => x.overflowX === 0), JSON.stringify(m.pages.map(x => x.overflowX)));
+    }
+  }
+}
+
+console.log('[18] 发布时旧图被占用（故障注入 EBUSY）→ 旧输出不动、新结果保留在 .staging');
+{
+  const d = path.join(OUT, 'busy');
+  const mk = (n) => page('busy' + n, Array.from({ length: n }, (_, i) => '<section data-card="b' + i + '"><h2>第' + i + '</h2>' + para(2) + '</section>').join(''));
+  const r1 = run([mk(3), '--out', d]);
+  check('先生成 3 张', r1.code === 0 && fs.existsSync(path.join(d, 'card03.png')), r1.out);
+  const before = fs.readFileSync(path.join(d, 'manifest.json'), 'utf8');
+  for (const point of ['commit-swap', 'commit-probe']) {
+    if (point === 'commit-probe') fs.writeFileSync(path.join(d, '用户自己的文件.txt'), 'x'); // 触发逐文件替换路径
+    const r2 = run([mk(2), '--out', d], { H2M_INJECT: point });
+    check(point + '：退出码 1', r2.code === 1, r2.out);
+    check(point + '：旧 manifest 与 3 张旧图原样', fs.readFileSync(path.join(d, 'manifest.json'), 'utf8') === before &&
+      ['card01.png', 'card02.png', 'card03.png'].every(f => fs.existsSync(path.join(d, f))), fs.readdirSync(d));
+    check(point + '：新结果保留在 .staging', fs.existsSync(path.join(d + '.staging', 'manifest.json')), r2.out);
+    check(point + '：提示关闭占用程序', /关闭正在查看/.test(r2.out), r2.out);
+  }
+  const r3 = run([mk(2), '--out', d]);
+  check('解除占用后再跑：发布成功且残留清理', r3.code === 0 && !fs.existsSync(path.join(d, 'card03.png')) &&
+    !fs.existsSync(d + '.staging') && !fs.existsSync(d + '.old') && fs.existsSync(path.join(d, '用户自己的文件.txt')), r3.out);
 }
 
 console.log('[10] 目录整洁');
