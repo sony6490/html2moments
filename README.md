@@ -4,18 +4,19 @@
 
 Purely local: no model calls, no cloud APIs, no npm dependencies. Only Node 22+ (native `WebSocket`; 实测 v25.2.1) and a local Chrome / Edge installation (实测 Chrome 158). 唯一的网络用途是**抓取你指定的目标网页**；本地文件转换完全离线。目前仅支持 Windows。
 
-> 当前版本 v0.2.13 · 交接与已知问题见 [`AGENTS.md`](AGENTS.md)（唯一事实源）
+> 当前版本 v0.2.14 · 交接与已知问题见 [`AGENTS.md`](AGENTS.md)（唯一事实源）
 
 ## 一键用法
 
 1. 把 HTML 文件放进 `input\` 目录（可放多个），**双击 `一键生成朋友圈图片.bat`**。
 2. 或者直接把 HTML 文件**拖到 bat 图标上**。
 3. 想转网址：双击 `用网址生成图片.bat`，粘贴 `http://` 或 `https://` 地址即可。
-4. **转公众号 / 博客 / 新闻等文章，推荐加 `--paged`**（见下节），输出全是方图。
+4. **转公众号 / 博客 / 新闻等文章：双击 `文章转朋友圈方图.bat`**，粘贴网址或把 HTML 拖上去。会抽出正文、按 1080 方图分页，字号 28px（见下节）。
+5. 整理多余文件：双击 `整理文件夹.bat`，先预览再确认；后悔了就双击 `撤销上次整理.bat`（7 天内有效）。
 
 图片统一生成在 `output\<文件名>\`，含 `cardNN.png`（超过 9 张时分到 `组01\`、`组02\`…）、`manifest.json` 和 `预览.html`。根目录只放程序文件。
 
-## 文章类网页：`--paged` 分页方图（实验，推荐）
+## 文章类网页：分页方图（`文章转朋友圈方图.bat` / `--paged`）
 
 ```powershell
 node html2moments.js "https://mp.weixin.qq.com/s/xxxx" --paged
@@ -37,7 +38,7 @@ node html2moments.js "https://mp.weixin.qq.com/s/xxxx" --paged --min-font 28   #
 | 28 | 9 | 1 条（恰好） |
 | 34 | 13 | 2 条 |
 
-默认值是否调整尚在决策中（AGENTS K12）。
+`文章转朋友圈方图.bat` 使用 28；其他入口仍为 22。是否改全局默认见 [`docs/decision-K12-K7.md`](docs/decision-K12-K7.md)（结论：暂不改）。超过 9 张时会用中文提示分了几组、怎么处理。
 
 ## 后台自动做什么（你不用管）
 
@@ -46,7 +47,8 @@ node html2moments.js "https://mp.weixin.qq.com/s/xxxx" --paged --min-font 28   #
 3. **可读性保障**：小于下限的文字自动抬到下限，大字号原样保留；下限通过浏览器调试通道执行，不受网站安全策略（CSP）拦截。
 4. **不出废图**：反爬拦截页、登录页直接报错并给出处理办法，不生成错误内容的图；内容超出画面时写警告。
 5. **原子发布**：先生成到 `output\<名字>.staging\`，全部成功才替换正式目录。中途失败或图片正被别的程序打开时，**上一次的完整结果不动**，新结果保留在 `.staging`。
-6. **留痕与整洁**：日志、网页快照、浏览器 profile 集中在 `.runtime\`；profile 每次运行后删除，快照 7 天后自动清理；日志追加写、上限 1MB。
+6. **留痕与整洁**：日志、网页快照、浏览器 profile 集中在 `.runtime\`；profile 每次运行后删除，快照 7 天后自动清理（`--no-snapshot` 不保存）；日志追加写、上限 1MB。
+7. **脱敏**：manifest 只记站点名和哈希、本地文件名，不记完整网址；日志不记正文内容。网页快照含整页内容，属敏感级，只在本机。
 
 ## 目录结构
 
@@ -54,12 +56,14 @@ node html2moments.js "https://mp.weixin.qq.com/s/xxxx" --paged --min-font 28   #
 html2moments\
 ├─ 一键生成朋友圈图片.bat      ← 本地 HTML 一键入口
 ├─ 用网址生成图片.bat          ← 网址入口
-├─ 整理文件夹.bat              ← 清理/归位（默认预览，输 y 才执行）
+├─ 文章转朋友圈方图.bat        ← 文章入口（分页方图，28px）
+├─ 整理文件夹.bat              ← 清理/归位（默认预览，输 y 才执行，可撤销）
+├─ 撤销上次整理.bat            ← 从回收区还原（7 天内）
 ├─ html2moments.js             ← 核心程序
 ├─ theme.css                   ← 可读性主题（只抬字号下限）
 ├─ README.md / LICENSE / AGENTS.md / package.json
 ├─ .gitignore / .gitattributes / .pre-commit-config.yaml
-├─ docs\                       ← 审查与决策记录
+├─ docs\                       ← 审查与决策记录（decision-K12-K7.md 等）
 ├─ dashboard\                  ← 全景看板（只放状态指针，内容以 AGENTS.md 为准）
 ├─ test\smoke.js               ← 冒烟测试（npm test）
 ├─ input\                      ← 放待转换 HTML（已 gitignore）
@@ -84,16 +88,21 @@ html2moments\
 | `--out DIR` / `--chrome PATH` | 输出目录 / 浏览器路径 | 自动 |
 | `--bootstrap` | 生成带 `data-card` 标记的副本供人工确认 | — |
 | `--doctor` | 环境自检 | — |
-| `--tidy [--apply]` | 整理目录（默认只预览） | — |
+| `--tidy [--apply]` | 整理目录（默认只预览；删除项进回收区 7 天） | — |
+| `--undo-tidy` | 撤销上次整理 | — |
+| `--no-snapshot` | 不保存网页快照 | 保存 7 天 |
 
 ## 故障排查
 
 | 现象 | 处理 |
 |---|---|
-| 文章输出成一张长图 | 加 `--paged` |
+| 文章输出成一张长图 | 改用 `文章转朋友圈方图.bat`（或命令行加 `--paged`） |
 | 报「网站拒绝了自动访问（反爬限制）」 | 知乎等站点会拦截自动访问。在浏览器打开文章，`Ctrl+S` 选「网页，全部」保存到 `input\`，再双击 bat。**本工具不做反爬绕过** |
 | 报「发布失败：图片正被其他程序打开」 | 关闭看图软件 / 微信里打开的图片，再运行一次。新结果在 `output\<名字>.staging\`，旧结果未改动 |
-| 字太小 | `--paged --min-font 28`（或 34）；页数会增加 |
+| 字太小 | 用 `文章转朋友圈方图.bat`（28px）；更大可命令行 `--paged --min-font 34`，页数会增加 |
+| 超过 9 张、被分成了组01/组02 | 一条朋友圈最多 9 张，按组分几条发；想一条发完用 `一键生成朋友圈图片.bat`（字小）或 `--limit 9` |
+| 整理时误删了文件 | 双击 `撤销上次整理.bat`（7 天内） |
+| 「程序意外退出（退出码 …）」 | 再运行一次；仍失败把 `.runtime\log.txt` 最后 20 行发给维护者 |
 | 官网首页留白多、页数少 | 官网首页文字少、以装饰排版为主，不是本工具的主要场景 |
 | 识别到了错误的元素 | 用 `--selector` 显式指定，如 `--selector "section.slide"` |
 | `Chrome CDP 未能启动` | 跑 `--doctor`，或用 `--chrome` 指定浏览器路径 |
@@ -106,7 +115,7 @@ html2moments\
 
 ```powershell
 node --check html2moments.js
-npm test                    # 冒烟测试，当前 58 项
+npm test                    # 冒烟测试，当前 67 项（[21] 会对根目录执行一次整理并立即撤销）
 pre-commit run --all-files  # 推送前密钥扫描（gitleaks）
 ```
 

@@ -254,6 +254,42 @@ console.log('[18] 发布时旧图被占用（故障注入 EBUSY）→ 旧输出�
     !fs.existsSync(d + '.staging') && !fs.existsSync(d + '.old') && fs.existsSync(path.join(d, '用户自己的文件.txt')), r3.out);
 }
 
+console.log('[19] 脱敏：manifest 不含完整路径、日志不含正文片段（K31）');
+{
+  const f = page('privacy', '<article><h1>机密标题ABC</h1>' + Array.from({ length: 6 }, () => '<p>正文片段XYZ不应进日志，' + '填充文字，'.repeat(20) + '</p>').join('') + '</article>');
+  const d = path.join(OUT, 'privacy');
+  const r = run([f, '--out', d, '--paged']);
+  check('退出码 0', r.code === 0, r.out);
+  if (r.code === 0) {
+    const raw = fs.readFileSync(path.join(d, 'manifest.json'), 'utf8'), m = JSON.parse(raw);
+    check('manifest 无 source 完整路径', !('source' in m) && !raw.includes(ROOT.replace(/\\/g, '\\\\')), raw.slice(0, 300));
+    check('manifest 有 sourceName 与 textExtraction', m.sourceName === 'privacy.html' && m.textExtraction === 'ok', JSON.stringify({ n: m.sourceName, t: m.textExtraction }));
+    check('终端输出不含正文片段', !/正文片段XYZ|机密标题ABC/.test(r.out), r.out);
+  }
+}
+
+console.log('[20] 超过 9 张：中文分组提示（铁律 12）');
+{
+  const f = page('hint', '<article><h1>长文</h1>' + Array.from({ length: 120 }, (_, i) => '<h2>节' + i + '</h2>' + para(8)).join('') + '</article>');
+  const d = path.join(OUT, 'hint');
+  const r = run([f, '--out', d, '--paged']);
+  check('退出码 0', r.code === 0, r.out);
+  check('提示含组数与处理办法', /超过一条朋友圈的 9 张上限[\s\S]*--limit 9/.test(r.out), r.out);
+}
+
+console.log('[21] 整理可撤销：--tidy --apply 移入回收区，--undo-tidy 还原（铁律 12）');
+{
+  // 注意：这一步会对真实项目根目录执行整理（预期只命中下面这个测试文件），随后撤销还原
+  const stray = path.join(ROOT, 'snapshot-h2m-smoke.html');
+  fs.writeFileSync(stray, '<p>smoke</p>');
+  const r1 = run(['--tidy', '--apply']);
+  check('整理后文件已离开根目录', r1.code === 0 && !fs.existsSync(stray), r1.out);
+  check('提示可撤销', /回收区[\s\S]*撤销上次整理/.test(r1.out), r1.out);
+  const r2 = run(['--undo-tidy']);
+  check('撤销后文件回到根目录', r2.code === 0 && fs.existsSync(stray), r2.out);
+  try { fs.unlinkSync(stray); } catch (_) {}
+}
+
 console.log('[10] 目录整洁');
 {
   check('根目录无新增文件', fs.readdirSync(ROOT).sort().join('|') === rootBefore,

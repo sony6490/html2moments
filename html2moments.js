@@ -12,7 +12,7 @@ const path = require('path');
 const net = require('net');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const VERSION = '0.2.13';
+const VERSION = '0.2.14b';
 
 const ROOT = __dirname;
 const INPUT_DIR = path.join(ROOT, 'input');          // 用户放置待转换 HTML
@@ -21,6 +21,7 @@ const RUNTIME_DIR = path.join(ROOT, '.runtime');     // 运行时缓存（每次
 const PROFILE_DIR = path.join(RUNTIME_DIR, 'profile');
 const SNAPSHOT_DIR = path.join(RUNTIME_DIR, 'snapshots');
 const LOG = path.join(RUNTIME_DIR, 'log.txt');
+const TRASH_DIR = path.join(RUNTIME_DIR, 'trash');
 const CHROME_TMP = path.join(RUNTIME_DIR, 'tmp');      // Chrome 临时文件不落 C 盘 %TEMP%（铁律 1）
 const LOG_MAX_BYTES = 1024 * 1024;                     // 日志追加写，超 1MB 只保留后半段
 const SNAPSHOT_TTL_MS = 7 * 86400 * 1000;
@@ -58,7 +59,7 @@ function parseArgs(argv) {
   const o = {
     files: [], width: 1080, height: 1080, mode: 'auto', shrink: false, strict: false,
     minFont: 20, limit: 0, longMax: LONG_MAX_DEFAULT, selector: null, theme: path.join(ROOT, 'theme.css'),
-    out: null, chrome: null, bootstrap: false, doctor: false, tidy: false, apply: false, help: false,
+    out: null, chrome: null, bootstrap: false, doctor: false, tidy: false, apply: false, undo: false, help: false, snapshot: true,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -67,6 +68,8 @@ function parseArgs(argv) {
     else if (a === '--doctor') o.doctor = true;
     else if (a === '--tidy') o.tidy = true;
     else if (a === '--apply') o.apply = true;
+    else if (a === '--undo-tidy') o.undo = true;
+    else if (a === '--no-snapshot') o.snapshot = false;
     else if (a === '--shrink') o.shrink = true;
     else if (a === '--strict') o.strict = true;
     else if (a === '--no-theme') o.theme = null;
@@ -119,7 +122,9 @@ function usage() {
   --out DIR / --chrome PATH
   --bootstrap        生成带 data-card 标记的副本（人工确认）
   --doctor           环境自检
-  --tidy [--apply]   整理目录：预览/执行清理（临时文件、快照、profile、根目录散落 HTML）
+  --tidy [--apply]   整理目录：预览/执行清理；删除项先进回收区，保留 7 天
+  --undo-tidy        撤销上一次整理（从回收区还原）
+  --no-snapshot      不保存网页快照（默认保存 7 天，供离线复现）
   -h, --help
 `);
 }
@@ -184,6 +189,15 @@ function addFoot(html, foot) {
   return html.replace('data-foot="' + FOOT_PH + '"', () => 'data-foot="' + foot + '"')
              .split('data-foot="' + FOOT_PH + '"').join('data-foot=""');
 }
+// 脱敏（铁律 3，K31）：manifest/日志只记站点与哈希，不记完整 URL 路径参数与正文片段
+function sourceInfo(file) {
+  if (/^https?:\/\//i.test(file)) {
+    const u = new URL(file);
+    return { sourceType: 'url', sourceHost: u.hostname, sourceHash: crypto.createHash('sha256').update(file).digest('hex').slice(0, 16) };
+  }
+  return { sourceType: 'file', sourceName: path.basename(file) };
+}
+function shownSource(file) { return /^https?:\/\//i.test(file) ? new URL(file).hostname + '/…' : path.basename(file); }
 function slugOf(file) {
   if (/^https?:\/\//i.test(file)) {
     const u = new URL(file);
@@ -346,6 +360,7 @@ async function navigate(cdp, url, isURL) {
   }
   const guard = (await cdp.send('Runtime.evaluate', {
     expression: '({title:document.title||"",len:(document.body&&document.body.innerText||"").trim().length,' +
+      'raw:(document.body&&document.body.textContent||"").trim().length,state:document.readyState,href:location.host,' +
       'head:(document.body&&document.body.innerText||"").trim().slice(0,300)})',
     returnByValue: true
   })).result.value;
@@ -353,9 +368,15 @@ async function navigate(cdp, url, isURL) {
   if (guard.len < 300 && /登录|验证|login|sign in|access denied|禁止访问/i.test(guard.title)) DIE('页面需要登录或被拒绝访问：' + guard.title);
   // 反爬拦截页：正文很短且是错误 JSON 或拦截提示（知乎实测返回 code 40362）。不尝试绕过，提示用户手动保存
   if (guard.len < 2000 && /^\s*\{\s*"error"|请求存在异常|限制本次访问|访问过于频繁|环境异常|安全验证/.test(guard.head))
-    DIE('网站拒绝了自动访问（反爬限制）：' + guard.head.replace(/\s+/g, ' ').slice(0, 80) +
-        '\n  处理办法：在浏览器里打开这篇文章，按 Ctrl+S 选「网页，全部」保存到 input\\，再双击「一键生成朋友圈图片.bat」');
-  if (guard.len < 40 && isURL) DIE('页面内容过少（' + guard.len + ' 字符），可能是空页或加载失败。');
+    DIE('网站拒绝了自动访问（反爬限制）' +
+        '\n  处理办法：在浏览器里打开这篇文章，按 Ctrl+S 选「网页，全部」保存到 input\\，再把文件拖到「文章转朋友圈方图.bat」上');
+  if (guard.len < 40 && isURL) {
+    // 只记结构信息，不记正文（K31）；innerText 不含隐藏元素，raw(textContent) 可区分「真空页」与「内容被隐藏/验证页」
+    log('  └ [诊断] 可见文字 ' + guard.len + '，全部文字 ' + guard.raw + '，readyState ' + guard.state + '，实际站点 ' + guard.href + '，标题长度 ' + guard.title.length);
+    DIE('页面没有可见内容（' + guard.len + ' 字），可能是网站临时返回了验证页、空页，或加载未完成。' +
+        '\n  处理办法：① 稍等 1–2 分钟再试一次；② 在浏览器里打开这个网址，看是否要求验证；' +
+        '\n           ③ 仍不行：浏览器里 Ctrl+S 选「网页，全部」保存到 input\\，再把文件拖到「文章转朋友圈方图.bat」上');
+  }
   return null;
 }
 
@@ -529,6 +550,7 @@ function makePreview(outDir, base, o, results) {
     '</div></body></html>';
 }
 
+let SNAPSHOT_ON = true;
 async function fetchFallback(url) {
   log('  └ 浏览器被拦，改用 HTTP 抓取 + 本地渲染');
   let res;
@@ -558,10 +580,11 @@ async function fetchFallback(url) {
     if (/^(data:|#|javascript:|mailto:)/i.test(val)) return all;
     try { return attr + '="' + new URL(val, base).href + '"'; } catch (_) { return all; }
   });
+  // 回退渲染必须落一个本地文件；--no-snapshot 时用完即删（见 renderFile 末尾）
   fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
-  const p = path.join(SNAPSHOT_DIR, 'snapshot-' + Date.now() + '.html');
+  const p = path.join(SNAPSHOT_DIR, (SNAPSHOT_ON ? 'snapshot-' : 'tmp-') + Date.now() + '.html');
   fs.writeFileSync(p, html, 'utf8');
-  log('  └ 已存抓取快照：' + path.basename(p) + '（离线可复现，铁律 3 审查范围内）');
+  if (SNAPSHOT_ON) log('  └ 已存抓取快照：' + path.basename(p) + '（敏感级，仅本机，7 天后自动删除）');
   return p;
 }
 
@@ -812,8 +835,8 @@ async function renderPaged(cdp, head, themeCss, cards, o, outDir, base, info) {
   const grouped = pages.length > 9;
   const manifest = {
     tool: 'html2moments', version: VERSION, generatedAt: new Date().toISOString(),
-    source: info.source, sourceSha256: info.sha, mode: 'paged', detectedSelector: info.selector,
-    extracted: !!info.extracted, size: [o.width, o.height], minFont: o.minFont,
+    ...info.src, sourceSha256: info.sha, mode: 'paged', detectedSelector: info.selector,
+    textExtraction: info.extraction, size: [o.width, o.height], minFont: o.minFont,
     pages: [], groups: [], warnings: [],
   };
   const results = [];
@@ -898,20 +921,32 @@ async function renderPaged(cdp, head, themeCss, cards, o, outDir, base, info) {
     if (!manifest.groups[g]) manifest.groups[g] = [];
     manifest.groups[g].push(rel);
     results.push({ file: rel, title: (grouped ? '组' + (g + 1) + ' · ' : '') + pad(i + 1) + ' ' + pages[i].title });
-    log('  ✓ ' + rel + '  ' + pages[i].title + (scale < 1 ? '（缩放 ' + scale + '）' : ''));
+    log('  ✓ ' + rel + (scale < 1 ? '（缩放 ' + scale + '）' : ''));   // 不记正文片段（K31）
   }
-  if (grouped) log('  └ 共 ' + pages.length + ' 页，已按 9 张一组分到 ' + manifest.groups.length + ' 个子目录，可分几条朋友圈发');
+  if (grouped) {
+    const hint = '共 ' + pages.length + ' 张，超过一条朋友圈的 9 张上限，已分成 ' + manifest.groups.length + ' 组（组01、组02…），可分几条发。' +
+      '想一条发完：改用「一键生成朋友圈图片」（字号更小），或命令行加 --limit 9 只取前 9 张';
+    log('  └ [提示] ' + hint); manifest.warnings.push(hint);
+  }
   fs.writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
   fs.writeFileSync(path.join(outDir, '预览.html'), makePreview(outDir, base, o, results), 'utf8');
   log('完成：' + outDir + '（' + results.length + ' 张分页方图）');
 }
 
 async function renderFile(cdp, file, o, outDir) {
+  SNAPSHOT_ON = o.snapshot;
+  try { return await renderFileInner(cdp, file, o, outDir); }
+  finally {
+    if (!o.snapshot && fs.existsSync(SNAPSHOT_DIR))
+      for (const f of fs.readdirSync(SNAPSHOT_DIR)) if (/^tmp-/.test(f)) { try { fs.unlinkSync(path.join(SNAPSHOT_DIR, f)); } catch (_) {} }
+  }
+}
+async function renderFileInner(cdp, file, o, outDir) {
   const themeCss = o.theme && fs.existsSync(o.theme) ? fs.readFileSync(o.theme, 'utf8') : '';
   const isURL = /^https?:\/\//i.test(file);
   let working = file, workingIsURL = isURL;
   let url = isURL ? file : 'file:///' + path.resolve(file).replace(/\\/g, '/');
-  log('处理：' + (isURL ? file : path.basename(file)));
+  log('处理：' + shownSource(file));
   const navErr = await navigate(cdp, url, isURL);
   if (navErr) {
     if (!isURL) DIE('页面无法打开：' + navErr);
@@ -920,14 +955,14 @@ async function renderFile(cdp, file, o, outDir) {
     url = 'file:///' + path.resolve(working).replace(/\\/g, '/');
     const err2 = await navigate(cdp, url, false);
     if (err2) DIE('抓取后的本地页面也无法打开：' + err2);
-  } else if (isURL) {
+  } else if (isURL && o.snapshot) {
     const snap = (await cdp.send('Runtime.evaluate', {
       expression: 'document.documentElement.outerHTML', returnByValue: true
     })).result.value;
     const snapPath = path.join(SNAPSHOT_DIR, 'snapshot-' + Date.now() + '.html');
     fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
     fs.writeFileSync(snapPath, snap, 'utf8');
-    log('  └ 已存网页快照：' + path.basename(snapPath) + '（离线可复现，铁律 3 审查范围内）');
+    log('  └ 已存网页快照：' + path.basename(snapPath) + '（敏感级，仅本机，7 天后自动删除）');
   }
   await cdp.send('Emulation.setDeviceMetricsOverride',
     { width: o.width, height: o.height, deviceScaleFactor: 1, mobile: false });
@@ -985,7 +1020,8 @@ async function renderFile(cdp, file, o, outDir) {
 
   if (paged) {
     return renderPaged(cdp, raw.head, themeCss, raw.list, o, outDir, base, {
-      source: isURL ? file : path.resolve(file), selector: detected.selector, extracted: detected.extracted,
+      src: sourceInfo(file), selector: detected.selector,
+      extraction: detected.extracted ? 'ok' : detected.fallback ? 'fallback' : 'n/a',
       sha: workingIsURL ? null : crypto.createHash('sha256').update(fs.readFileSync(working)).digest('hex'),
     });
   }
@@ -1014,7 +1050,7 @@ async function renderFile(cdp, file, o, outDir) {
   if (cleared) log('  └ 已清除上次生成的 ' + cleared + ' 个旧文件，避免误发旧图');
   const manifest = {
     tool: 'html2moments', version: VERSION, generatedAt: new Date().toISOString(),
-    source: isURL ? file : path.resolve(file),
+    ...sourceInfo(file),
     sourceSha256: workingIsURL ? null : crypto.createHash('sha256').update(fs.readFileSync(working)).digest('hex'),
     auto: auto, detectedSelector: detected.selector,
     detectedCount: detected.count, fallback: !!detected.fallback, synthesized: !!detected.synthesized,
@@ -1137,7 +1173,7 @@ async function renderFile(cdp, file, o, outDir) {
       fs.writeFileSync(path.join(outDir, f), Buffer.from(shot.data, 'base64'));
       manifest.cards.push({ file: f, title: list[i].title, scale: scales[i] || 1 });
       results.push({ file: f, title: list[i].title });
-      log('  ✓ ' + f + '  ' + list[i].title);
+      log('  ✓ ' + f);
     }
   }
 
@@ -1149,7 +1185,34 @@ async function renderFile(cdp, file, o, outDir) {
   log('完成：' + outDir + '（' + results.length + ' 张输出）');
 }
 
+function pruneTrash() {
+  if (!fs.existsSync(TRASH_DIR)) return;
+  const cutoff = Date.now() - SNAPSHOT_TTL_MS;
+  for (const d of fs.readdirSync(TRASH_DIR)) {
+    const p = path.join(TRASH_DIR, d);
+    try { if (fs.statSync(p).mtimeMs < cutoff) rmTree(p); } catch (e) { log('  [跳过回收区] ' + d + '：' + e.message); }
+  }
+}
+function undoTidy() {
+  const dirs = fs.existsSync(TRASH_DIR) ? fs.readdirSync(TRASH_DIR).filter(d => fs.existsSync(path.join(TRASH_DIR, d, 'journal.json'))).sort() : [];
+  if (!dirs.length) { log('[撤销] 没有可撤销的整理记录（回收区为空或已超过 7 天）。'); return; }
+  const dir = path.join(TRASH_DIR, dirs[dirs.length - 1]);
+  const j = JSON.parse(fs.readFileSync(path.join(dir, 'journal.json'), 'utf8'));
+  let ok = 0, skip = 0;
+  for (const it of j.items.slice().reverse()) {
+    const src = path.join(ROOT, it.to), dst = path.join(ROOT, it.from);
+    try {
+      if (!fs.existsSync(src)) { skip++; log('  [跳过] 已不存在：' + it.to); continue; }
+      if (fs.existsSync(dst)) { skip++; log('  [跳过] 原位置已有同名文件，未覆盖：' + it.from); continue; }
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.renameSync(src, dst); ok++;
+    } catch (e) { skip++; log('  [跳过] ' + it.from + '：' + e.message); }
+  }
+  if (!skip) rmTree(dir);
+  log('[撤销] 已还原 ' + ok + ' 项' + (skip ? '，跳过 ' + skip + ' 项（回收区保留，未删除）' : '') + '：整理时间 ' + j.at);
+}
 function tidy(o) {
+  pruneTrash();
   const KEEP = new Set(['.git', 'input', 'output', 'test', '.runtime']);
   const actions = [];
   for (const p of pruneSnapshots(false)) actions.push(['删除过期快照', p, 'file']);
@@ -1183,16 +1246,32 @@ function tidy(o) {
   log('[整理] ' + (o.apply ? '执行' : '预览（加 --apply 才执行）') + '，共 ' + actions.length + ' 项：');
   for (const [why, p] of actions) log('  · ' + why + '：' + path.relative(ROOT, p));
   if (!o.apply) return;
+  // 铁律 12：高风险操作可撤销 —— 删除项先移入回收区，保留 7 天，--undo-tidy 还原
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const trash = path.join(TRASH_DIR, stamp);
+  const journal = [];
   for (const [, p, kind] of actions) {
     try {
+      if (kind !== 'move') {
+        const dest = path.join(trash, path.relative(ROOT, p));
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.renameSync(p, dest);
+        journal.push({ from: path.relative(ROOT, p), to: path.relative(ROOT, dest) });
+        continue;
+      }
       if (kind === 'move') {
         fs.mkdirSync(INPUT_DIR, { recursive: true });
         const dest = uniquePath(path.join(INPUT_DIR, path.basename(p))); // 同名不覆盖，自动加 -1 后缀
         fs.renameSync(p, dest);
         if (path.basename(dest) !== path.basename(p)) log('  · 重名，已改名为 ' + path.basename(dest));
-      } else if (kind === 'dir') rmTree(p);
-      else fs.unlinkSync(p);
+        journal.push({ from: path.relative(ROOT, p), to: path.relative(ROOT, dest) });
+      }
     } catch (e) { log('  [跳过] ' + path.relative(ROOT, p) + '：' + e.message); }
+  }
+  if (journal.length) {
+    fs.mkdirSync(trash, { recursive: true });
+    fs.writeFileSync(path.join(trash, 'journal.json'), JSON.stringify({ at: new Date().toISOString(), items: journal }, null, 2), 'utf8');
+    log('[整理] 已移入回收区：.runtime\\trash\\' + stamp + '（7 天后自动删除；双击「撤销上次整理.bat」可还原）');
   }
   log('[整理] 完成。新结构：input\\（输入）· output\\（输出）· .runtime\\（临时）· 根目录仅程序文件。');
 }
@@ -1213,6 +1292,7 @@ async function main() {
   try {
     const o = parseArgs(process.argv.slice(2)); // 放进 try：参数错误也给友好提示并写日志
     if (o.help) { usage(); return; }
+    if (o.undo) { undoTidy(); return; }
     if (o.tidy) { tidy(o); return; }
     if (o.doctor) { await doctor(o); return; }
     if (o.bootstrap) { o.files.forEach(bootstrap); return; }
