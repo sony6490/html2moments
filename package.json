@@ -1,6 +1,6 @@
 {
   "name": "html2moments",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "description": "本地 0 token：HTML -> 微信朋友圈图片卡",
   "main": "html2moments.js",
   "bin": { "html2moments": "html2moments.js" },
