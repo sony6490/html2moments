@@ -12,7 +12,7 @@ const path = require('path');
 const net = require('net');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const VERSION = '0.2.7';
+const VERSION = '0.2.13';
 
 const ROOT = __dirname;
 const INPUT_DIR = path.join(ROOT, 'input');          // 用户放置待转换 HTML
@@ -238,9 +238,38 @@ function clearOldOutputs(outDir) {
 // 原子发布（铁律 9）：先渲染到同级 .staging 目录，全部成功后才替换正式输出。
 // 中途失败或原生崩溃时，正式目录里上一次的完整结果保持不动，不会出现「旧图删了、新图只出一半」。
 function stagingOf(outDir) { return outDir.replace(/[\\/]+$/, '') + '.staging'; }
+// 提交分两种：
+//  A. 目录整体交换（输出目录只含本工具文件时）：outDir → .old，stage → outDir，再删 .old。
+//     Windows 上目录内有文件被占用时第一步 rename 就会失败，此时什么都没改，旧输出完好。
+//  B. 逐文件替换（--out 指向含用户文件的目录）：先逐个确认旧文件可删，全部可删才动手。
+// 任何失败都保留 .staging（新结果不丢），并如实报告旧输出状态（K28：v0.2.12 曾在删到一半时失败、又删掉新结果）。
+function onlyOwnFiles(dir) {
+  return fs.readdirSync(dir).every(f => OWN_OUTPUT.test(f) || /^组\d+$/.test(f));
+}
+function inject(point) {
+  if (process.env.H2M_INJECT === point) { const e = new Error('故障注入：' + point); e.code = 'EBUSY'; throw e; }
+}
 function commitOutput(stage, outDir) {
-  fs.mkdirSync(outDir, { recursive: true });
-  clearOldOutputs(outDir);                       // 只删本工具生成的文件名，--out 指向用户目录也安全
+  if (!fs.existsSync(outDir)) { fs.renameSync(stage, outDir); return; }
+  if (onlyOwnFiles(outDir)) {
+    const old = outDir.replace(/[\\/]+$/, '') + '.old';
+    rmTree(old);
+    inject('commit-swap');
+    fs.renameSync(outDir, old);                 // 失败 → 旧输出原样、stage 原样
+    try { fs.renameSync(stage, outDir); }
+    catch (e) { fs.renameSync(old, outDir); throw e; }  // 回滚
+    try { rmTree(old); } catch (e) { log('  └ [警告] 旧输出暂未删除（文件被占用），下次「整理文件夹」会清理：' + path.basename(old)); }
+    return;
+  }
+  // B：先探测，全部可删才删
+  const victims = fs.readdirSync(outDir).filter(f => OWN_OUTPUT.test(f) || /^组\d+$/.test(f)).map(f => path.join(outDir, f));
+  for (const p of victims) {
+    if (fs.statSync(p).isDirectory()) continue;
+    const probe = p + '.h2m-probe';
+    inject('commit-probe');
+    fs.renameSync(p, probe); fs.renameSync(probe, p);   // 被占用的文件 rename 会失败
+  }
+  for (const p of victims) rmTree(p);
   for (const f of fs.readdirSync(stage)) fs.renameSync(path.join(stage, f), path.join(outDir, f));
   rmTree(stage);
 }
@@ -316,11 +345,16 @@ async function navigate(cdp, url, isURL) {
     }
   }
   const guard = (await cdp.send('Runtime.evaluate', {
-    expression: '({title:document.title||"",len:(document.body&&document.body.innerText||"").trim().length})',
+    expression: '({title:document.title||"",len:(document.body&&document.body.innerText||"").trim().length,' +
+      'head:(document.body&&document.body.innerText||"").trim().slice(0,300)})',
     returnByValue: true
   })).result.value;
   // 正文很少且标题像登录/拦截页才判定拦截，避免误杀标题里恰好含「验证」的正常文章
   if (guard.len < 300 && /登录|验证|login|sign in|access denied|禁止访问/i.test(guard.title)) DIE('页面需要登录或被拒绝访问：' + guard.title);
+  // 反爬拦截页：正文很短且是错误 JSON 或拦截提示（知乎实测返回 code 40362）。不尝试绕过，提示用户手动保存
+  if (guard.len < 2000 && /^\s*\{\s*"error"|请求存在异常|限制本次访问|访问过于频繁|环境异常|安全验证/.test(guard.head))
+    DIE('网站拒绝了自动访问（反爬限制）：' + guard.head.replace(/\s+/g, ' ').slice(0, 80) +
+        '\n  处理办法：在浏览器里打开这篇文章，按 Ctrl+S 选「网页，全部」保存到 input\\，再双击「一键生成朋友圈图片.bat」');
   if (guard.len < 40 && isURL) DIE('页面内容过少（' + guard.len + ' 字符），可能是空页或加载失败。');
   return null;
 }
@@ -418,6 +452,7 @@ async function collect(cdp, selector) {
   return (await cdp.send('Runtime.evaluate', { expression: expr, returnByValue: true })).result.value;
 }
 
+let PENDING_FLOOR = 0;
 function buildDoc(head, themeCss, body, o, scale, mode) {
   const css = `
     html,body{margin:0!important;padding:0!important;width:${o.width}px!important;
@@ -430,23 +465,36 @@ function buildDoc(head, themeCss, body, o, scale, mode) {
       max-width:none!important;max-height:none!important;margin:0 0 24px!important;
       padding:${Math.round(56 / scale)}px ${Math.round(60 / scale)}px ${Math.round(76 / scale)}px!important;
       overflow:${mode === 'long' ? 'visible' : 'hidden'}!important;background:#fff!important;transform:none!important;}
+    /* 卡片的祖先包裹（原站 .rich_media_area_primary_inner 等）常有 max-width + margin:auto 居中 + padding，
+       会把强制 ${o.width}px 宽的卡片整体右移、被 body overflow:hidden 裁掉（K25：公众号实测右移 222px）。
+       祖先只为保留选择器上下文，不应参与布局。 */
+    body :has([data-card]):not([data-card]){width:auto!important;max-width:none!important;min-width:0!important;
+      margin:0!important;padding:0!important;border:0!important;left:auto!important;right:auto!important;
+      position:static!important;transform:none!important;float:none!important;}
     [data-card]::after{content:attr(data-foot);position:absolute;left:60px;right:60px;bottom:24px;
       border-top:1px solid #e3e6e9;padding-top:12px;font:16px/1.4 "Microsoft YaHei",sans-serif;color:#7d858d;}
   `;
   // 字号下限：只把计算后小于 floor 的文字元素抬到 floor，大字号原样保留（替代旧 theme.css 的 * 一刀切）
   const floor = themeCss ? Math.max(o.minFont, 22) : 0;
-  const floorJs = floor ? '<script>(function(){var F=' + floor + ';' +
-    'document.querySelectorAll("[data-card] *").forEach(function(e){' +
-    'if(![].some.call(e.childNodes,function(n){return n.nodeType===3&&n.textContent.trim();}))return;' +
-    'if(parseFloat(getComputedStyle(e).fontSize)<F)e.style.setProperty("font-size",F+"px","important");});})();</script>' : '';
+  // 字号下限不再用页内 <script>：原站 CSP（如公众号）会拦截内联脚本，document.write 后限制仍在，导致 --min-font 无效
+  // （v0.2.10 实测：默认与 --min-font 34 输出完全相同）。改由 writeDoc 通过 CDP 执行，CDP 不受页面 CSP 约束。
+  PENDING_FLOOR = floor;
   return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' + head +
-         '<style>' + themeCss + '</style><style>' + css + '</style></head><body>' + body + floorJs + '</body></html>';
+         '<style>' + themeCss + '</style><style>' + css + '</style></head><body>' + body + '</body></html>';
 }
 
 async function writeDoc(cdp, doc) {
   await cdp.send('Runtime.evaluate', {
     expression: 'document.open();document.write(' + JSON.stringify(doc) + ');document.close();'
   });
+  if (PENDING_FLOOR) {
+    const r = await cdp.send('Runtime.evaluate', { returnByValue: true, expression: `(() => { let n = 0;
+      document.querySelectorAll('[data-card] *').forEach(e => {
+        if (![...e.childNodes].some(t => t.nodeType === 3 && t.textContent.trim())) return;
+        if (parseFloat(getComputedStyle(e).fontSize) < ${PENDING_FLOOR}) { e.style.setProperty('font-size', '${PENDING_FLOOR}px', 'important'); n++; }
+      }); return n; })()` });
+    if (r.exceptionDetails) log('  └ [警告] 字号下限未能应用：' + (r.exceptionDetails.text || ''));
+  }
   await cdp.send('Runtime.evaluate', {
     expression: 'new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(1))))', awaitPromise: true
   });
@@ -540,14 +588,18 @@ function waitImagesInPage() {
 /* 正文抽取：优先已知正文容器，否则从 body 逐层下钻到「承载 ≥80% 正文」的最深节点。
    只做删除（导航/侧栏/页脚/表单/广告），不改写正文与样式。 */
 function extractMainInPage() {
+  // 按文本节点计数，跳过 script/style：公众号正文多为 <section><span>，没有 <p>；且 #js_content 初始 visibility:hidden，innerText 为空
   var textLen = function (e) {
-    return [].reduce.call(e.querySelectorAll('p,li,h1,h2,h3,h4,blockquote,pre,td'),
-      function (n, x) { return n + (x.textContent || '').trim().length; }, 0);
+    var n = 0, w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT, {
+      acceptNode: function (t) { return /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(t.parentNode.nodeName) ? 2 : 1; }
+    });
+    while (w.nextNode()) n += w.currentNode.nodeValue.trim().length;
+    return n;
   };
   var total = textLen(document.body);
   if (total < 200) return null;
   var PREF = ['#js_content', '.rich_media_content', 'article', 'main', '[role=main]', '.post-content',
-    '.entry-content', '.article-content', '.markdown-body', '#content'];
+    '.entry-content', '.article-content', '.markdown-body', '.RichContent-inner', '.RichText', '.Post-RichText', '#content'];
   var root = null, how = '';
   for (var i = 0; i < PREF.length && !root; i++) {
     var el = document.querySelector(PREF[i]);
@@ -605,8 +657,13 @@ function paginateInPage() {
         var w = card.clientWidth, ratio = im.naturalHeight / im.naturalWidth;
         // 占满卡片宽度、高度上限 45%：一页能放下「图 + 文」或两张图，避免每张图独占一页
         var h = Math.round(Math.min(avail * 0.45, Math.max(160, w * ratio)));
+        // 只设 width:100% 时，原站的左边距/缩进会把区块整体推出卡片右侧（v0.2.7 截图：配图右侧被裁）
+        e.style.setProperty('box-sizing', 'border-box', 'important');
         e.style.setProperty('width', '100%', 'important');
-        e.style.setProperty('max-width', 'none', 'important');
+        e.style.setProperty('max-width', '100%', 'important');
+        e.style.setProperty('margin-left', '0', 'important');
+        e.style.setProperty('margin-right', '0', 'important');
+        e.style.setProperty('left', 'auto', 'important');
         e.style.setProperty('min-height', h + 'px', 'important');
         e.style.setProperty('background-size', 'cover', 'important');
         e.style.setProperty('background-position', 'center', 'important');
@@ -679,7 +736,8 @@ function paginateInPage() {
   };
   var flush = function (oversize) {
     var h = test.querySelector('h1,h2,h3');
-    pages.push({ html: wrapAnc(test.outerHTML), title: h ? h.textContent.trim().slice(0, 40) : '', oversize: !!oversize });
+    var title = h ? h.textContent.trim() : (test.textContent || '').replace(/\s+/g, ' ').trim();
+    pages.push({ html: wrapAnc(test.outerHTML), title: title.slice(0, 24), oversize: !!oversize });
   };
   reset();
   var queue = blocks.slice();
@@ -728,7 +786,13 @@ async function renderPaged(cdp, head, themeCss, cards, o, outDir, base, info) {
     'max-height:' + avail + 'px!important;height:auto;object-fit:contain}' +
     // 企业官网常用固定高度、绝对定位、浮动、轮播位移布局：分页时会让每块独占一页。仅在 --paged 下拉平（已知取舍，见 AGENTS K9）
     '\n[data-card] *:not(img):not(svg):not(video):not(canvas):not(picture){height:auto!important;min-height:0!important;' +
-    'max-height:none!important;position:static!important;float:none!important;transform:none!important;}';
+    'max-height:none!important;position:static!important;float:none!important;transform:none!important;max-width:100%!important;box-sizing:border-box!important;' +
+    // 公众号等站点用大段 margin/padding 和左缩进排版：方图里变成大片留白、文字被推出右侧（v0.2.9 截图）
+    'margin-left:0!important;margin-right:0!important;padding-left:0!important;padding-right:0!important;' +
+    'margin-top:0!important;margin-bottom:0!important;padding-top:0!important;padding-bottom:0!important;}' +
+    '\n[data-card] p,[data-card] li,[data-card] h1,[data-card] h2,[data-card] h3,[data-card] h4,[data-card] blockquote,' +
+    '[data-card] pre,[data-card] table,[data-card] figure,[data-card] img{margin-bottom:0.6em!important;}' +
+    '\n[data-card] li{margin-left:1.4em!important;}';
   let pages = [];
   for (const card of cards) {
     await writeDoc(cdp, buildDoc(head, css, card.html, o, 1, 'grid'));
@@ -769,6 +833,57 @@ async function renderPaged(cdp, head, themeCss, cards, o, outDir, base, info) {
       if (next < 0.8 || c.minFont * next < o.minFont) break;
       scale = next;
     }
+    // 诊断（K25）：找出右边界超出卡片内容区的元素，写日志与 manifest，只读不改
+    const wide = (await cdp.send('Runtime.evaluate', { returnByValue: true, expression: `(() => {
+      const card = document.querySelector('[data-card]'); if (!card) return null;
+      const cr = card.getBoundingClientRect(), cs = getComputedStyle(card);
+      const z = parseFloat(cs.zoom) || 1, limit = Math.min(cr.right - parseFloat(cs.paddingRight) * z, innerWidth) + 1;
+      const out = [];
+      card.querySelectorAll('*').forEach(e => {
+        const r = e.getBoundingClientRect();
+        if (r.width === 0 || r.right <= limit) return;
+        if (e.parentElement && e.parentElement !== card && e.parentElement.getBoundingClientRect().right > limit) return; // 只报最外层
+        const st = getComputedStyle(e);
+        out.push({ tag: e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (typeof e.className === 'string' && e.className ? '.' + e.className.split(' ')[0] : ''),
+          over: Math.round(r.right - limit), w: Math.round(r.width), left: Math.round(r.left - cr.left),
+          css: 'width:' + st.width + ' minW:' + st.minWidth + ' ml:' + st.marginLeft + ' pl:' + st.paddingLeft +
+               ' ti:' + st.textIndent + ' ws:' + st.whiteSpace + ' disp:' + st.display + ' inlineW:' + (e.style.width || '-') });
+      });
+      // 第二层：逐个文本节点量实际排版行（元素盒子没超，但文字本身溢出盒子的情况，v0.2.12-diag 实测元素级为 0 而截图仍被裁）
+      const tw = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+      const txt = []; let maxRight = 0;
+      while (tw.nextNode()) {
+        const t = tw.currentNode; if (!t.nodeValue.trim()) continue;
+        const rg = document.createRange(); rg.selectNodeContents(t);
+        for (const r of rg.getClientRects()) {
+          maxRight = Math.max(maxRight, r.right);
+          if (r.right > limit && txt.length < 5) {
+            const p = t.parentElement, st = getComputedStyle(p);
+            txt.push({ tag: 'TEXT@' + p.tagName.toLowerCase() + (typeof p.className === 'string' && p.className ? '.' + p.className.split(' ')[0] : ''),
+              over: Math.round(r.right - limit), w: Math.round(r.width), left: Math.round(r.left - cr.left),
+              css: 'parentW:' + Math.round(p.getBoundingClientRect().width) + ' ws:' + st.whiteSpace + ' wb:' + st.wordBreak +
+                   ' ow:' + st.overflowWrap + ' ls:' + st.letterSpacing + ' ti:' + st.textIndent + ' disp:' + st.display +
+                   ' text:' + t.nodeValue.trim().slice(0, 12) });
+          }
+        }
+      }
+      // 第三层：卡片的祖先包裹（wrapAnc 保留了原站 #page-content / .rich_media_area 等）若更窄且 overflow:hidden，会把整张卡裁掉，
+      // 而卡片内元素相对卡片并不超宽 —— 这正是元素级测量为 0 的可能原因
+      const anc = [];
+      for (let a = card.parentElement; a && a !== document.documentElement; a = a.parentElement) {
+        const st = getComputedStyle(a), r = a.getBoundingClientRect();
+        anc.push(a.tagName.toLowerCase() + (a.id ? '#' + a.id : '') + (typeof a.className === 'string' && a.className ? '.' + a.className.split(' ')[0] : '') +
+          '[w=' + Math.round(r.width) + ' left=' + Math.round(r.left) + ' ov=' + st.overflowX + ' maxW=' + st.maxWidth + ' pl=' + st.paddingLeft + ']');
+      }
+      const items = out.slice(0, 5).concat(txt);
+      return { cardW: Math.round(cr.width), zoom: z, limit: Math.round(limit - cr.left), maxTextRight: Math.round(maxRight - cr.left),
+        vw: innerWidth, docW: document.documentElement.scrollWidth, anc: anc.join(' > '), cardLeft: Math.round(cr.left), items, total: out.length + txt.length };
+    })()` })).result.value;
+    if (wide && (wide.total || wide.cardLeft)) {
+      log('  └ [警告] 第 ' + (i + 1) + ' 页内容超出画面：卡片左偏 ' + wide.cardLeft + 'px，祖先链 ' + (wide.anc || '(无)'));
+      manifest.warnings.push('第 ' + (i + 1) + ' 页内容超出画面（卡片左偏 ' + wide.cardLeft + 'px，超宽 ' + wide.total + ' 处）');
+      for (const x of wide.items) log('      超宽 +' + x.over + 'px  ' + x.tag + '  w=' + x.w + ' left=' + x.left + '  ' + x.css);
+    }
     let height = o.height;
     if (c.scroll > c.client) {
       // 单个元素（大表格、超长段落）方图放不下：这一页单独出长图并留痕
@@ -779,7 +894,7 @@ async function renderPaged(cdp, head, themeCss, cards, o, outDir, base, info) {
       log('  └ [警告] ' + msg); manifest.warnings.push(msg); scale = 1;
     }
     await shoot(cdp, o, path.join(dir, path.basename(rel)), height);
-    manifest.pages.push({ file: rel, title: pages[i].title, scale, height, group: g + 1 });
+    manifest.pages.push({ file: rel, title: pages[i].title, scale, height, group: g + 1, minFontPx: +(c.minFont * scale).toFixed(1), overflowX: wide ? wide.total : null, cardLeft: wide ? wide.cardLeft : null });
     if (!manifest.groups[g]) manifest.groups[g] = [];
     manifest.groups[g].push(rel);
     results.push({ file: rel, title: (grouped ? '组' + (g + 1) + ' · ' : '') + pad(i + 1) + ' ' + pages[i].title });
@@ -840,20 +955,21 @@ async function renderFile(cdp, file, o, outDir) {
     }
   }
   const paged = o.mode === 'paged';
-  if (paged && detected.fallback && !o.strict) {
+  // 作者显式标了 data-card 才按卡分页；其余自动识别（如公众号每段一个 <section>，37 个候选 → 42 页）一律先抽正文、连续排版
+  if (paged && auto && !o.strict && detected.selector !== '[data-card]') {
     const ex = await evalInPage(cdp, extractMainInPage);
     if (ex) {
       raw = await collect(cdp, '[data-h2m-root]');
       detected.selector = '正文抽取 ' + ex.tag + '（' + ex.how + '）'; detected.extracted = true;
       log('  └ 已抽取正文：' + ex.tag + '，约 ' + ex.text + ' 字（去掉导航/侧栏/页脚）');
-    } else {
+    } else if (detected.fallback) {
       // body 不能作为卡片（写入新文档时 <body> 标签会被合并丢失属性），包一层 div
       await cdp.send('Runtime.evaluate', { expression: `(() => { const d = document.createElement('div');
         d.setAttribute('data-h2m-root', ''); d.setAttribute('data-card', (document.title || '正文').slice(0, 40));
         while (document.body.firstChild) d.appendChild(document.body.firstChild); document.body.appendChild(d); })()` });
       raw = await collect(cdp, '[data-h2m-root]');
       log('  └ 未找到明显正文容器，按整页分页');
-    }
+    } else log('  └ 未找到明显正文容器，沿用自动识别的 ' + detected.selector + ' 分页');
   }
   if (!raw.found) DIE('页面内没有可处理的卡片内容。');
   let list = raw.list;
@@ -1040,7 +1156,7 @@ function tidy(o) {
   if (fs.existsSync(PROFILE_DIR)) actions.push(['删除浏览器临时 profile', PROFILE_DIR, 'dir']);
   if (fs.existsSync(CHROME_TMP)) actions.push(['删除浏览器临时文件', CHROME_TMP, 'dir']);
   if (fs.existsSync(OUTPUT_DIR)) for (const d of fs.readdirSync(OUTPUT_DIR))
-    if (/\.staging$/.test(d)) actions.push(['删除中断留下的半成品', path.join(OUTPUT_DIR, d), 'dir']);
+    if (/\.(staging|old)$/.test(d)) actions.push(['删除中断留下的临时目录', path.join(OUTPUT_DIR, d), 'dir']);
   for (const name of ['运行日志.txt', '.profile']) {
     const p = path.join(ROOT, name);
     if (fs.existsSync(p)) actions.push(['删除根目录遗留临时文件', p, fs.statSync(p).isDirectory() ? 'dir' : 'file']);
@@ -1127,6 +1243,7 @@ async function main() {
         const target = await fetch('http://127.0.0.1:' + port + '/json/new?' + encodeURIComponent('about:blank'), { method: 'PUT' });
         const t = await target.json();
         const cdp = await CDP.connect(t.webSocketDebuggerUrl);
+        await cdp.send('Page.setBypassCSP', { enabled: true }).catch(() => {});
         const stage = stagingOf(outDir);
         rmTree(stage);                               // 上次崩溃留下的半成品
         fs.mkdirSync(stage, { recursive: true });
@@ -1135,8 +1252,17 @@ async function main() {
           commitOutput(stage, outDir);
           log('已发布到：' + outDir);
         } catch (e) {
-          try { rmTree(stage); } catch (_) {}
-          if (fs.existsSync(outDir)) log('  └ 生成失败，上一次的输出保持不变：' + outDir);
+          if (fs.existsSync(path.join(stage, 'manifest.json'))) {
+            // 渲染已完成、只是发布失败：保留新结果，绝不删除
+            const busy = /EBUSY|EPERM|EACCES/.test(e.code || e.message);
+            log('  └ [发布失败] ' + (busy ? '输出目录里有图片正被其他程序打开（看图软件、微信等）' : e.message));
+            log('  └ 新生成的图片完好，在：' + stage);
+            log('  └ 上一次的输出' + (fs.existsSync(path.join(outDir, 'manifest.json')) ? '未被改动' : '可能不完整，请以 .staging 为准') + '：' + outDir);
+            log('  └ 处理办法：关闭正在查看这些图片的程序，再运行一次即可');
+          } else {
+            try { rmTree(stage); } catch (_) {}
+            if (fs.existsSync(outDir)) log('  └ 生成失败，上一次的输出未被改动：' + outDir);
+          }
           throw e;
         } finally { cdp.close(); }
       }
